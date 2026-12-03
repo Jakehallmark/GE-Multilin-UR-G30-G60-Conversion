@@ -8,7 +8,7 @@ Converts GE Multilin UR series **G30** relay settings to **G60** format via a st
 
 | Metric | Result |
 |--------|--------|
-| Current converter | **v1.0.9** |
+| Current converter | **v1.1.0** |
 | Consecutive conversions | **500 / 500 passed** |
 | Workflows | URS + XML (alternating) |
 | Site files | 4 production G30 exports (FW 5.9x – 7.6x) |
@@ -31,7 +31,8 @@ Each [GitHub Release](https://github.com/Jakehallmark/GE-Multilin-UR-G30-G60-Con
 │   ├── G60 Base [8.4x].xml / .urs
 │   ├── G60 Base [8.5x].xml / .urs
 │   ├── G60 Base [8.6x].urs
-│   └── G60 Base [8.7x].xml / .urs
+│   ├── G60 Base [8.7x].xml / .urs
+│   └── G60 Base [8.8x].xml / .urs
 ├── firmware/                      # Analogoperand CSV maps (bundled into the exe)
 ├── aio/                           # GUI source + build.ps1 / release.ps1
 ├── _tmp_stress/                   # Optional local stress harness
@@ -126,6 +127,7 @@ python convert_g30_to_g60_urs.py --help
 | `bases/G60 Base [8.4x].xml` | `G60 Base [8.4x].urs` | 840 |
 | `bases/G60 Base [8.5x].xml` | `G60 Base [8.5x].urs` | 850 |
 | `bases/G60 Base [8.7x].xml` | `G60 Base [8.7x].urs` | 870 |
+| `bases/G60 Base [8.8x].xml` | `G60 Base [8.8x].urs` | 880 |
 
 Export each blank template from UR Setup on the matching relay firmware. The converter preserves each template's `version` and `orderCode` in the output. Analogoperand CSV maps live in `firmware/` and are bundled into the GUI exe.
 

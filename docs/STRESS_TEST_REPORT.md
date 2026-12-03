@@ -2,7 +2,7 @@
 
 **Report date:** July 9, 2026  
 **Converter version (this run):** 1.0.6 (build 1)  
-**Current converter:** 1.0.9 (build 1)  
+**Current converter:** 1.1.0 (build 1)  
 **Overall result:** **PASS**
 
 ## Executive summary

@@ -6,6 +6,7 @@ Converted/
 !bases/G60 Base*.xml
 *.urs
 !bases/G60 Base*.urs
+*.urk
 
 # Local UR firmware images (encrypted binaries; keep Analogoperand CSVs)
 firmware/**/*.SFD
@@ -30,6 +31,7 @@ Publix*.xml
 # Stress-test run output (keep _tmp_stress/run_stress.py)
 _tmp_stress/runs/
 _tmp_stress/runs_*/
+_local_g30_corpus/
 
 # Unused NuGet spec (release workflow publishes the exe directly)
 packaging/

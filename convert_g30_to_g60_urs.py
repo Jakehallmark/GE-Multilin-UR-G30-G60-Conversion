@@ -32,12 +32,18 @@ from convert_g30_to_g60 import (
     _G60_ASSIGN_VO_BASE,
     _G60_USER_DISPLAY_CODE_OFFSET,
     _USER_DISPLAY_ITEMS_LABEL,
+    DroppedRecord,
+    G60OnlyRecord,
+    TransferredRecord,
     _flex_assign_vo_number,
     build_flex_operand_map,
     build_g30_to_g60_signal_names_via_analogoperands,
+    build_html_report,
     build_lookup,
+    build_path_map,
     build_signal_code_map_from_urs_annotations,
     build_signal_operand_tables,
+    check_range,
     derive_g30_identity_from_urs_stem,
     derive_output_device_name,
     derive_output_file_stem,
@@ -80,6 +86,8 @@ class UrsConversionStats:
 class UrsConvertResult:
     output_path: Path
     verification: VerificationResult
+    report_path: Optional[Path] = None
+    stats: Optional[UrsConversionStats] = None
 
 
 
@@ -325,11 +333,14 @@ def convert_urs(
     *,
     g30_xml_path: Optional[Path] = None,
     app_dir: Optional[Path] = None,
+    write_report: bool = True,
+    output_stem_override: Optional[str] = None,
 ) -> UrsConvertResult:
     """
     Convert a G30 .urs file to G60 format.
 
-    Returns the written output path and a post-write verification report.
+    Returns the written output path, post-write verification report, and
+    optional HTML conversion report path (written beside the .urs output).
     """
     root_dir = app_dir or app_root_dir()
 
@@ -345,6 +356,7 @@ def convert_urs(
     g60_work = copy.deepcopy(g60_root)
 
     g60_lookup = build_lookup(g60_work)
+    g60_path_map = build_path_map(g60_work)
     g60_flex_fv_map: dict[str, str] = {}
     for s in g60_work.iter("Setting"):
         if s.get("SettingType") == "Flex":
@@ -415,17 +427,26 @@ def convert_urs(
     output_device_name = ur_title_case(
         derive_output_device_name(g30_device_raw, g60_order_code)
     )
-    output_stem = derive_output_file_stem(output_device_name, g60_version)
+    output_stem = (
+        output_stem_override.strip()
+        if output_stem_override and output_stem_override.strip()
+        else derive_output_file_stem(output_device_name, g60_version)
+    )
     output_path = output_dir / f"{output_stem}.urs"
+    output_html_path = output_dir / f"{output_stem}_OR.html"
 
     print(f"Output device    : {output_device_name}")
     print(f"Output firmware  : {g60_version or '(unknown)'}")
     print(f"Output URS       : {output_path.name}")
+    if write_report:
+        print(f"Output report    : {output_html_path.name}")
     print()
 
     stats = UrsConversionStats()
     output_rows: list[UrsDataRow] = []
     transferred_keys: set[tuple[str, str, str, str]] = set()
+    transferred_records: list[TransferredRecord] = []
+    g60_only_records: list[G60OnlyRecord] = []
     vo_names = _g30_virtual_output_names(g30_urs)
 
     for tpl_row in g60_urs_tpl.data_rows:
@@ -433,6 +454,8 @@ def convert_urs(
         g60_key = (key[0], key[1], key[2], key[3], "0")
         g60_setting = g60_lookup.get(g60_key)
         g30_row = g30_lookup.get(key)
+        setting_path = g60_path_map.get(id(g60_setting), "") if g60_setting is not None else ""
+        setting_name = g60_setting.get("screenName", key[0]) if g60_setting is not None else key[0]
 
         if g60_setting is None or g30_row is None:
             # No G30 value to transfer: keep the G60 URS template's native
@@ -442,10 +465,24 @@ def convert_urs(
             # is a human-readable dotted string and corrupts the URS value.
             output_rows.append(tpl_row)
             stats.kept_default += 1
+            if g30_row is None:
+                g60_only_records.append(
+                    G60OnlyRecord(
+                        path=setting_path,
+                        label_id=key[0],
+                        group=key[1],
+                        module=key[2],
+                        name=setting_name,
+                        setting_type=g60_setting.get("SettingType", "") if g60_setting is not None else "URS",
+                        default_value=tpl_row.value,
+                    )
+                )
             continue
 
         setting_type = g60_setting.get("SettingType", "")
         label_id = g60_setting.get("labelID", "") or key[0]
+        adjustment_note: Optional[str] = None
+        range_warning: Optional[str] = None
 
         # Match the XML pipeline's Number rules on the URS path:
         #   * IPv4 registers stay packed uint32 (URS native form)
@@ -464,10 +501,12 @@ def convert_urs(
                 source_num = adjusted if adjusted is not None else g30_row.value
                 if note:
                     stats.auto_adjusted += 1
+                    adjustment_note = note
                 # Prefer the URS template's native format string for precision
                 # (same quantity style EnerVista stores), falling back to XML.
                 precision_template = tpl_row.value or work.get("value", "")
                 new_value = reformat_number_value(source_num, precision_template)
+                range_warning = check_range(g60_setting, new_value)
 
             output_rows.append(
                 UrsDataRow(
@@ -477,6 +516,24 @@ def convert_urs(
                     module=tpl_row.module,
                     item=tpl_row.item,
                     value=new_value,
+                )
+            )
+            transferred_records.append(
+                TransferredRecord(
+                    path=setting_path,
+                    label_id=key[0],
+                    group=key[1],
+                    module=key[2],
+                    item=key[3],
+                    bit="0",
+                    g60_name=setting_name,
+                    g30_name=setting_name,
+                    setting_type=setting_type,
+                    g30_value=new_value,
+                    g60_template_value=tpl_row.value,
+                    range_warning=range_warning,
+                    original_g30_value=g30_row.value if adjustment_note else None,
+                    adjustment_note=adjustment_note,
                 )
             )
             stats.transferred += 1
@@ -496,6 +553,21 @@ def convert_urs(
                     module=tpl_row.module,
                     item=tpl_row.item,
                     value=g30_row.value,
+                )
+            )
+            transferred_records.append(
+                TransferredRecord(
+                    path=setting_path,
+                    label_id=key[0],
+                    group=key[1],
+                    module=key[2],
+                    item=key[3],
+                    bit="0",
+                    g60_name=setting_name,
+                    g30_name=setting_name,
+                    setting_type=setting_type,
+                    g30_value=g30_row.value,
+                    g60_template_value=tpl_row.value,
                 )
             )
             stats.transferred += 1
@@ -521,6 +593,7 @@ def convert_urs(
         )
         if note:
             stats.auto_adjusted += 1
+            adjustment_note = note
 
         new_value = _format_urs_value(
             dict(work_setting.attrib),
@@ -540,11 +613,42 @@ def convert_urs(
                 value=new_value,
             )
         )
+        transferred_records.append(
+            TransferredRecord(
+                path=setting_path,
+                label_id=key[0],
+                group=key[1],
+                module=key[2],
+                item=key[3],
+                bit="0",
+                g60_name=setting_name,
+                g30_name=setting_name,
+                setting_type=setting_type,
+                g30_value=new_value,
+                g60_template_value=tpl_row.value,
+                original_g30_value=g30_row.value if adjustment_note else None,
+                adjustment_note=adjustment_note,
+            )
+        )
         stats.transferred += 1
         transferred_keys.add(key)
 
     g60_keys = {row.key for row in g60_urs_tpl.data_rows}
-    stats.dropped_g30 = sum(1 for key in g30_lookup if key not in g60_keys)
+    dropped_records: list[DroppedRecord] = []
+    for key, row in g30_lookup.items():
+        if key not in g60_keys:
+            dropped_records.append(
+                DroppedRecord(
+                    path="G30 URS",
+                    label_id=key[0],
+                    group=key[1],
+                    module=key[2],
+                    name=key[0],
+                    setting_type="URS",
+                    value=row.value,
+                )
+            )
+    stats.dropped_g30 = len(dropped_records)
 
     output_urs = UrsFile(
         header_fields=update_header_for_output(
@@ -563,6 +667,11 @@ def convert_urs(
             f"Output path '{output_path}' would overwrite an input file. "
             "Pass a different output directory."
         )
+    if write_report and output_html_path.resolve() in input_paths:
+        raise ValueError(
+            f"Report path '{output_html_path}' would overwrite an input file. "
+            "Pass a different output directory."
+        )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     write_urs_file(output_urs, output_path)
@@ -572,6 +681,48 @@ def convert_urs(
         output_path,
         transferred_keys=transferred_keys,
     )
+
+    written_report: Optional[Path] = None
+    if write_report:
+        value_changes = [r for r in transferred_records if r.value_changed]
+        name_diffs = [r for r in transferred_records if r.name_changed]
+        range_warnings = [r for r in transferred_records if r.range_warning]
+        unchanged = [r for r in transferred_records if not r.value_changed]
+
+        g30_ts = g30_urs.header_fields[6] if len(g30_urs.header_fields) > 6 else ""
+        g30_info = {
+            "version": g30_version or "",
+            "orderCode": g30_urs.order_code or "",
+            "deviceName": g30_device_raw,
+            "deviceName_display": ur_title_case(g30_device_raw),
+            "URSetupVersion": "URS Export",
+            "TimeCreated": g30_ts,
+        }
+        g60_info = {
+            "version": g60_version or "",
+            "orderCode": g60_order_code or "",
+            "deviceName": g60_work.get("deviceName", ""),
+            "deviceName_display": ur_title_case(g60_work.get("deviceName", "")),
+            "URSetupVersion": g60_work.get("URSetupVersion", ""),
+            "TimeCreated": g60_work.get("TimeCreated", ""),
+        }
+        report_html = build_html_report(
+            g30_urs_path,
+            g60_urs_template_path,
+            output_path,
+            output_device_name,
+            g30_info,
+            g60_info,
+            transferred_records,
+            value_changes,
+            name_diffs,
+            range_warnings,
+            unchanged,
+            g60_only_records,
+            dropped_records,
+        )
+        output_html_path.write_text(report_html, encoding="utf-8")
+        written_report = output_html_path
 
     sep = "-" * 60
     print(f"\n{sep}")
@@ -584,9 +735,16 @@ def convert_urs(
     print(f"  G30-only (not in G60 template)    : {stats.dropped_g30}")
     print(f"{sep}\n")
     print(f"URS written : {output_path.name}  ({output_path.stat().st_size:,} bytes)")
+    if written_report is not None:
+        print(f"HTML written: {written_report.name}  ({written_report.stat().st_size:,} bytes)")
     print(f"  Post-write verification : {verification.format_summary()}")
 
-    return UrsConvertResult(output_path=output_path, verification=verification)
+    return UrsConvertResult(
+        output_path=output_path,
+        verification=verification,
+        report_path=written_report,
+        stats=stats,
+    )
 
 
 def main(argv: Optional[list[str]] = None) -> int:

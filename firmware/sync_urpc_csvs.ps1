@@ -3,7 +3,7 @@
 #
 # Expected after a current URPC 7.30+ sync:
 #   g30: 730, 740, 760, 770, 840  (+ 590/600 if sourced from older UR Setup)
-#   g60: 840, 850, 860, 870
+#   g60: 840, 850, 860, 870, 880
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path $PSScriptRoot -Parent
@@ -14,7 +14,7 @@ if (-not (Test-Path $Urpc)) {
 }
 
 $g30Revs = @(590, 600, 730, 740, 760, 770, 840)
-$g60Revs = @(840, 850, 860, 870)
+$g60Revs = @(840, 850, 860, 870, 880)
 
 foreach ($rev in $g30Revs) {
     $src = Join-Path $Urpc "AnalogoperandTo61850_$rev.csv"

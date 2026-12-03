@@ -500,12 +500,12 @@ D66A,SRC 6 Frequency,HThdMHAI6.Hz.mag.f
 50B0,SRC 6 Negative Sequence Current Magnitude,ACsrcMSQI6.SeqA.c2.cVal.mag.f
 50B2,SRC 6 Negative Sequence Current Angle,ACsrcMSQI6.SeqA.c2.cVal.ang.f
 
-D66C SRC 1 Frequency,ACsrcMMXN1.Hz.mag.f
-D66E SRC 2 Frequency,ACsrcMMXN2.Hz.mag.f
-D670 SRC 3 Frequency,ACsrcMMXN3.Hz.mag.f
-D672 SRC 4 Frequency,ACsrcMMXN4.Hz.mag.f
-D674 SRC 5 Frequency,ACsrcMMXN5.Hz.mag.f
-D676 SRC 6 Frequency,ACsrcMMXN6.Hz.mag.f
+D66C,SRC 1 Frequency,ACsrcMMXN1.Hz.mag.f
+D66E,SRC 2 Frequency,ACsrcMMXN2.Hz.mag.f
+D670,SRC 3 Frequency,ACsrcMMXN3.Hz.mag.f
+D672,SRC 4 Frequency,ACsrcMMXN4.Hz.mag.f
+D674,SRC 5 Frequency,ACsrcMMXN5.Hz.mag.f
+D676,SRC 6 Frequency,ACsrcMMXN6.Hz.mag.f
 
 5686,SRC 1 Differential Ground Current Magnitude,ACsrcMMXU1.Adif.cVal.mag.f
 5688,SRC 1 Differential Ground Current Angle,ACsrcMMXU1.Adif.cVal.ang.f

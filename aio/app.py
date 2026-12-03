@@ -1,8 +1,18 @@
 """
-Standalone G30 → G60 converter GUI (Flet).
+Standalone G30 → G60 Relay Settings Converter GUI (Flet).
 
-Default workflow: G30 .urs device export → G60 .urs (Enervista-ready).
-Also supports G30 .xml → G60 .xml + HTML report.
+Split-Rail Studio layout:
+  - Single Convert: auto-detects G30 .urs or .xml, inspects source firmware &
+    order code, converts to selected G60 firmware (8.4x–8.8x), writes a full
+    HTML conversion report (_OR.html) beside every output, and runs post-write
+    register verification.
+  - Batch Queue: drop/add multiple G30 files and convert all to a single target
+    G60 firmware into a chosen destination folder, with strict per-file
+    isolation and non-colliding output names.
+  - Base Templates: inspect bundled G60 templates and Analogoperand CSV maps.
+  - Tabbed About dialog: About, Converter What's New, and G30/G60 Firmware notes.
+  - Diagnostics: captures app & conversion errors, packages logs into a ZIP,
+    and prompts to email jacob.hallmark@powersecure.com.
 """
 
 from __future__ import annotations
@@ -10,22 +20,20 @@ from __future__ import annotations
 import io
 import os
 import sys
+import traceback
 import webbrowser
 import zipfile
-from dataclasses import dataclass
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, cast
 
 APP_DIR = Path(__file__).resolve().parent
 REPO_ROOT = APP_DIR.parent
 
 
 def _bootstrap_flet_desktop_for_frozen() -> None:
-    """Use bundled Flet desktop client from a writable app dir.
-
-    PyInstaller builds still route through ``~/.flet/client`` by default, which
-    can fail on locked-down PCs (WinError 5 on rename). Point FLET_VIEW_PATH
-    at a copy under %LOCALAPPDATA% instead.
-    """
+    """Use bundled Flet desktop client from a writable %LOCALAPPDATA% dir."""
     if not getattr(sys, "frozen", False) or os.environ.get("FLET_VIEW_PATH"):
         return
 
@@ -80,20 +88,43 @@ else:
     if str(APP_DIR) not in sys.path:
         sys.path.insert(0, str(APP_DIR))
 
-import flet as ft
-from typing import Any, cast
+import flet as ft  # noqa: E402
 
-from convert_g30_to_g60 import convert, validate_g30_settings_xml  # noqa: E402
-from convert_g30_to_g60_urs import convert_urs  # noqa: E402
+from convert_g30_to_g60 import (  # noqa: E402
+    convert,
+    derive_g30_identity_from_urs_stem,
+    derive_output_device_name,
+    derive_output_file_stem,
+    parse_xml,
+    resolve_analogoperand_csv_detailed,
+    ur_title_case,
+    validate_g30_settings_xml,
+)
+from convert_g30_to_g60_urs import (  # noqa: E402
+    UrsConversionStats,
+    convert_urs,
+    firmware_dir,
+)
+from urs_io import find_companion_xml, parse_urs_file, resolve_urs_template  # noqa: E402
 from verify_conversion import VerificationResult, write_verification_report  # noqa: E402
-from urs_io import parse_urs_file, resolve_urs_template  # noqa: E402
 
-from base_templates import BaseTemplateInfo, app_base_dir, discover_base_templates  # noqa: E402
 from app_version import get_version_info  # noqa: E402
+from base_templates import BaseTemplateInfo, app_base_dir, discover_base_templates  # noqa: E402
+from diagnostics import (  # noqa: E402
+    SUPPORT_EMAIL,
+    DiagnosticBundle,
+    DiagnosticsRecorder,
+    open_email_with_bundle,
+    reveal_in_explorer,
+)
+from release_notes_data import (  # noqa: E402
+    CONVERTER_CHANGELOG,
+    G30_FIRMWARE_NOTES,
+    G60_FIRMWARE_NOTES,
+)
 
 
 def _click(handler: Any) -> Any:
-    """Bridge handler types for Flet's invariant ControlEventHandler stubs."""
     return handler
 
 
@@ -105,68 +136,65 @@ def _controls(controls: list[Any]) -> list[ft.Control]:
 class Palette:
     navy: str
     background: str
+    sidebar: str
     card: str
     border: str
     text: str
     dim: str
     accent: str
     ok: str
+    ok_bg: str
     warn: str
+    warn_bg: str
     error: str
+    error_bg: str
     on_accent: str
-    step_chip_bg: str
+    chip_bg: str
     selected_bg: str
-    dropzone_bg: str
-    badge_muted_bg: str
-    badge_accent_bg: str
-    disabled_bg: str
     log_bg: str
 
 
 LIGHT_PALETTE = Palette(
     navy="#1a2744",
     background="#f4f6f9",
+    sidebar="#eaeef4",
     card="#ffffff",
-    border="#dde1e8",
+    border="#d8dee8",
     text="#1a1d23",
-    dim="#6b7280",
+    dim="#5c6676",
     accent="#1d6fb8",
-    ok="#1a7a44",
-    warn="#b45309",
+    ok="#157347",
+    ok_bg="#e8f5ee",
+    warn="#a15c07",
+    warn_bg="#fef5e7",
     error="#b91c1c",
+    error_bg="#fdecec",
     on_accent="#ffffff",
-    step_chip_bg="#eef3fa",
-    selected_bg="#f0f7ff",
-    dropzone_bg="#fafbfc",
-    badge_muted_bg="#f3f4f6",
-    badge_accent_bg="#dbeafe",
-    disabled_bg="#fafafa",
+    chip_bg="#e8f1fb",
+    selected_bg="#edf5fd",
     log_bg="#f0f3f8",
 )
 
 DARK_PALETTE = Palette(
     navy="#e8edf5",
-    background="#12151c",
-    card="#1e2430",
-    border="#2d3548",
-    text="#e8eaed",
-    dim="#9aa3b2",
+    background="#11151d",
+    sidebar="#171c27",
+    card="#1d2432",
+    border="#2d3649",
+    text="#eaedf2",
+    dim="#97a2b5",
     accent="#4a9eed",
     ok="#3ecf7a",
-    warn="#f0a050",
-    error="#f07070",
+    ok_bg="#142e21",
+    warn="#f0a84b",
+    warn_bg="#332512",
+    error="#f27474",
+    error_bg="#36181a",
     on_accent="#ffffff",
-    step_chip_bg="#1a3050",
-    selected_bg="#1a2a3d",
-    dropzone_bg="#181d28",
-    badge_muted_bg="#2a3140",
-    badge_accent_bg="#1e3a5f",
-    disabled_bg="#1a1f2a",
-    log_bg="#161b26",
+    chip_bg="#1b2e47",
+    selected_bg="#1a2a40",
+    log_bg="#141923",
 )
-
-STEP_LABELS = ("Start", "Source", "Firmware", "Output", "Convert")
-WELCOME_STEP, SOURCE_STEP, FIRMWARE_STEP, OUTPUT_STEP, CONVERT_STEP = range(5)
 
 
 def default_output_dir() -> Path:
@@ -181,41 +209,209 @@ def _human_size(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.1f} MB"
 
 
-class ConverterWizard:
+@dataclass
+class SourceFileInfo:
+    path: Path
+    fmt: str  # "urs" or "xml"
+    g30_fw: str
+    order_code: str
+    device_name_raw: str
+    register_count: int
+    size_bytes: int
+    csv_status: str  # "exact" | "fallback" | "xml" | "missing"
+    csv_note: str
+    error: str = ""
+
+
+@dataclass
+class BatchItem:
+    info: SourceFileInfo
+    status: str = "queued"  # queued | running | ok | mismatch | error
+    status_detail: str = ""
+    output_path: Path | None = None
+    report_path: Path | None = None
+    verification: VerificationResult | None = None
+    log_text: str = ""
+    traceback_text: str = ""
+
+
+def inspect_g30_file(path: Path, target_fw: str = "") -> SourceFileInfo:
+    """Read-only inspection of a G30 .urs or .xml file for live UI display."""
+    if not path.is_file():
+        return SourceFileInfo(
+            path=path, fmt="", g30_fw="", order_code="", device_name_raw="",
+            register_count=0, size_bytes=0, csv_status="missing", csv_note="",
+            error="File not found.",
+        )
+
+    ext = path.suffix.lower()
+    size = path.stat().st_size
+    if ext == ".urs":
+        try:
+            parsed = parse_urs_file(path)
+        except Exception as exc:
+            return SourceFileInfo(
+                path=path, fmt="urs", g30_fw="", order_code="", device_name_raw="",
+                register_count=0, size_bytes=size, csv_status="missing", csv_note="",
+                error=f"Could not parse .urs file: {exc}",
+            )
+        order_code = (parsed.order_code or "").strip()
+        if order_code.upper().startswith("G60"):
+            return SourceFileInfo(
+                path=path, fmt="urs", g30_fw=parsed.firmware_version,
+                order_code=order_code, device_name_raw="",
+                register_count=len(parsed.data_rows), size_bytes=size,
+                csv_status="missing", csv_note="",
+                error="This file is a G60 export. Select a G30 source file.",
+            )
+        if order_code and not order_code.upper().startswith("G30"):
+            return SourceFileInfo(
+                path=path, fmt="urs", g30_fw=parsed.firmware_version,
+                order_code=order_code, device_name_raw="",
+                register_count=len(parsed.data_rows), size_bytes=size,
+                csv_status="missing", csv_note="",
+                error=f"Unexpected relay model ({order_code}). Expected a G30 export.",
+            )
+
+        companion = find_companion_xml(path)
+        g30_fw = parsed.firmware_version or ""
+        if companion and companion.exists():
+            try:
+                comp_root = parse_xml(companion)
+                dev_raw = comp_root.get("deviceName", order_code)
+                g30_fw = comp_root.get("version", g30_fw) or g30_fw
+            except Exception:
+                dev_raw = derive_g30_identity_from_urs_stem(path.stem)
+        else:
+            dev_raw = derive_g30_identity_from_urs_stem(path.stem)
+
+        fw_root = firmware_dir()
+        g30_csv, g30_exp, g30_exact = resolve_analogoperand_csv_detailed(
+            fw_root / "g30", preferred_fw=g30_fw
+        )
+        g60_csv, _g60_exp, _g60_exact = resolve_analogoperand_csv_detailed(
+            fw_root / "g60", preferred_fw=target_fw
+        )
+        if companion and companion.exists():
+            csv_status = "exact"
+            csv_note = f"Companion XML found ({companion.name}) — full signal table active."
+        elif g30_csv and g60_csv and g30_exact:
+            csv_status = "exact"
+            csv_note = f"Exact Analogoperand CSV match: {g30_csv.name} + {g60_csv.name}"
+        elif g30_csv and g60_csv:
+            csv_status = "fallback"
+            csv_note = (
+                f"Legacy G30 FW {g30_fw or '?'}: missing _{g30_exp}.csv; using {g30_csv.name} "
+                "fallback + URS annotations (verify User Display Pages in EnerVista)."
+            )
+        else:
+            csv_status = "missing"
+            csv_note = "Analogoperand CSV tables unavailable; User Display remapping limited."
+
+        return SourceFileInfo(
+            path=path,
+            fmt="urs",
+            g30_fw=g30_fw,
+            order_code=order_code,
+            device_name_raw=dev_raw,
+            register_count=len(parsed.data_rows),
+            size_bytes=size,
+            csv_status=csv_status,
+            csv_note=csv_note,
+        )
+
+    if ext == ".xml":
+        try:
+            root = validate_g30_settings_xml(path)
+        except Exception as exc:
+            return SourceFileInfo(
+                path=path, fmt="xml", g30_fw="", order_code="", device_name_raw="",
+                register_count=0, size_bytes=size, csv_status="missing", csv_note="",
+                error=str(exc),
+            )
+        reg_count = sum(1 for _ in root.iter("Setting"))
+        return SourceFileInfo(
+            path=path,
+            fmt="xml",
+            g30_fw=root.get("version", ""),
+            order_code=root.get("orderCode", ""),
+            device_name_raw=root.get("deviceName", ""),
+            register_count=reg_count,
+            size_bytes=size,
+            csv_status="xml",
+            csv_note="XML export includes embedded EnumType 10013 signal table + full HTML report (_OR.html).",
+        )
+
+    return SourceFileInfo(
+        path=path, fmt="", g30_fw="", order_code="", device_name_raw="",
+        register_count=0, size_bytes=size, csv_status="missing", csv_note="",
+        error="Unsupported file type. Select a G30 .urs or .xml export.",
+    )
+
+
+def predict_output_stem(info: SourceFileInfo, template: BaseTemplateInfo) -> str:
+    dev = ur_title_case(
+        derive_output_device_name(
+            info.device_name_raw or info.path.stem,
+            template.order_code or "G60",
+        )
+    )
+    return derive_output_file_stem(dev, template.version)
+
+
+class ConverterStudio:
     def __init__(self, page: ft.Page) -> None:
         self.page = page
+        self.version_info = get_version_info()
+        self.diagnostics = DiagnosticsRecorder(app_version=self.version_info.display)
+        self.diagnostics.log("INFO", f"App started ({self.version_info.display})")
+
         self.file_picker = ft.FilePicker()
         page.services.append(self.file_picker)
 
-        self.step = WELCOME_STEP
-        self.format_mode = "urs"
-        self.g30_path = ""
-        self.output_dir = str(default_output_dir())
-        self.selected_template_idx = 0
         self.templates: list[BaseTemplateInfo] = []
-        self.busy = False
-        self.log_text = ""
-        self.error_text = ""
-        self._last_xml: Path | None = None
-        self._last_html: Path | None = None
-        self._last_urs: Path | None = None
-        self._verification: VerificationResult | None = None
-        self._verification_report_path: Path | None = None
-        self.about_dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("About G30 → G60 Converter"),
-            actions=_controls([ft.TextButton(content="Close", on_click=_click(self._close_about))]),
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
+        self.selected_template_idx = 0
 
-        self.content_area = ft.Container(expand=True)
-        self.header_area = ft.Container()
-        self.next_btn = ft.FilledButton(content="Next", on_click=_click(self._on_next))
-        self.back_btn = ft.OutlinedButton(content="Back", on_click=_click(self._on_back))
-        self.step_row = ft.Row(alignment=ft.MainAxisAlignment.CENTER, spacing=8)
+        # Navigation & tab state
+        self.nav_mode = "single"  # single | batch | templates
+        self.inspector_tab = "verify"  # verify | mapping | log
+        self.about_tab = "about"  # about | changelog | firmware
+        self.fw_notes_side = "g60"  # g60 | g30
+
+        # Single-convert state
+        self.single_info: SourceFileInfo | None = None
+        self.single_out_dir = str(default_output_dir())
+        self.single_busy = False
+        self.single_log = ""
+        self.single_error = ""
+        self.single_output: Path | None = None
+        self.single_report: Path | None = None
+        self.single_verification: VerificationResult | None = None
+        self.single_vr_path: Path | None = None
+        self.single_stats: UrsConversionStats | None = None
+
+        # Batch-queue state (strictly isolated per item)
+        self.batch_items: list[BatchItem] = []
+        self.batch_out_dir = str(default_output_dir())
+        self.batch_busy = False
+        self.batch_progress_text = ""
+
+        # Error dialog state
+        self._pending_bundle: DiagnosticBundle | None = None
+        self._pending_bundle_kwargs: dict[str, Any] = {}
+        self._include_source_in_zip = False
+
+        # Dialog instances
+        self.about_dialog = ft.AlertDialog(modal=True)
+        self.error_dialog = ft.AlertDialog(modal=True)
+
+        # Root layout containers
+        self.rail_container = ft.Container(width=206)
+        self.main_container = ft.Container(expand=True)
 
         self._configure_page()
         self._reload_bases()
+        self.diagnostics.install_global_hooks(on_unhandled=self._on_unhandled_bundle)
         self._render()
 
     @property
@@ -232,14 +428,13 @@ class ConverterWizard:
         return brightness == ft.Brightness.DARK
 
     def _configure_page(self) -> None:
-        info = get_version_info()
-        self.page.title = f"G30 → G60 Converter {info.version}"
+        self.page.title = f"G30 → G60 Converter {self.version_info.version}"
         self.page.padding = 0
         self.page.theme_mode = ft.ThemeMode.SYSTEM
-        self.page.window.width = 800
-        self.page.window.height = 820
-        self.page.window.min_width = 700
-        self.page.window.min_height = 680
+        self.page.window.width = 1040
+        self.page.window.height = 740
+        self.page.window.min_width = 860
+        self.page.window.min_height = 620
         self.page.on_platform_brightness_change = self._on_platform_brightness_change
         self._apply_theme()
 
@@ -249,264 +444,203 @@ class ConverterWizard:
         self.page.theme = ft.Theme(font_family="Segoe UI", color_scheme_seed=pal.accent)
         self.page.dark_theme = ft.Theme(font_family="Segoe UI", color_scheme_seed=pal.accent)
 
-    def _on_platform_brightness_change(self, _event: ft.PlatformBrightnessChangeEvent) -> None:
-        if self.page.theme_mode != ft.ThemeMode.SYSTEM:
-            return
-        self._apply_theme()
-        self._render()
+    def _on_platform_brightness_change(self, _e: ft.PlatformBrightnessChangeEvent) -> None:
+        if self.page.theme_mode == ft.ThemeMode.SYSTEM:
+            self._apply_theme()
+            self._render()
 
-    async def _toggle_theme(self, _event: ft.ControlEvent) -> None:
+    async def _toggle_theme(self, _e: ft.ControlEvent) -> None:
         self.page.theme_mode = (
             ft.ThemeMode.LIGHT if self._is_dark_effective() else ft.ThemeMode.DARK
         )
         self._apply_theme()
         self._render()
 
-    def _close_about(self, _event: ft.ControlEvent) -> None:
-        self.page.pop_dialog()
-
-    async def _show_about(self, _event: ft.ControlEvent) -> None:
-        info = get_version_info()
-        pal = self._pal
-        self.about_dialog.content = ft.Column(
-            tight=True,
-            spacing=10,
-            controls=[
-                ft.Text(f"Version {info.display}", size=15, weight=ft.FontWeight.W_600, color=pal.text),
-                ft.Text(
-                    "Converts GE Multilin UR G30 relay settings for G60 upgrades.",
-                    size=13,
-                    color=pal.dim,
-                ),
-                ft.Text(
-                    "GitHub: github.com/Jakehallmark/GE-Multilin-UR-G30-G60-Conversion",
-                    size=12,
-                    color=pal.accent,
-                    selectable=True,
-                ),
-                ft.Text(
-                    "Built by Jacob Hallmark, Product Support",
-                    size=12,
-                    color=pal.dim,
-                ),
-            ],
-        )
-        self.page.show_dialog(self.about_dialog)
-
     def _reload_bases(self) -> None:
         self.templates = discover_base_templates(app_base_dir())
         if not self.templates:
             return
+        # Default to G60 Base.xml (860), or newest if absent
         default_idx = next(
             (i for i, t in enumerate(self.templates) if t.path.name == "G60 Base.xml"),
-            0,
+            len(self.templates) - 1,
         )
         self.selected_template_idx = default_idx
 
     def _selected_template(self) -> BaseTemplateInfo:
         if not self.templates:
-            raise ValueError("No target firmware base templates are bundled.")
-        idx = self.selected_template_idx
-        if idx < 0 or idx >= len(self.templates):
-            raise ValueError("Select a target firmware base template.")
-        return self.templates[idx]
+            raise ValueError("No G60 base templates found in bundled bases/ folder.")
+        return self.templates[self.selected_template_idx]
+
+    def _on_unhandled_bundle(self, bundle: DiagnosticBundle) -> None:
+        self._pending_bundle = bundle
+        self._pending_bundle_kwargs = {}
+        try:
+            self.page.run_task(self._open_error_dialog_async)
+        except Exception:
+            pass
+
+    def _show_snackbar(self, message: str) -> None:
+        self.page.show_dialog(ft.SnackBar(content=ft.Text(message)))
+
+    # ── Render root ──────────────────────────────────────────────────────────
 
     def _render(self) -> None:
-        self._refresh_step_row()
-        self.header_area.content = self._build_header()
-        self.content_area.content = self._build_step_content()
-        self._refresh_nav()
+        pal = self._pal
+        self.rail_container.bgcolor = pal.sidebar
+        self.rail_container.border = ft.Border(right=ft.BorderSide(1, pal.border))
+        self.rail_container.content = self._build_rail()
+
+        self.main_container.bgcolor = pal.background
+        self.main_container.content = self._build_main_view()
+
         if not self.page.controls:
-            body = ft.Container(
-                expand=True,
-                padding=ft.Padding.symmetric(horizontal=28, vertical=16),
-                content=ft.Column(
-                    expand=True,
-                    spacing=12,
-                    controls=_controls([
-                        self.header_area,
-                        ft.Divider(height=1, color=self._pal.border),
-                        self.step_row,
-                        self.content_area,
-                        ft.Row(
-                            alignment=ft.MainAxisAlignment.END,
-                            controls=_controls([self.back_btn, self.next_btn]),
-                        ),
-                    ]),
-                ),
-            )
             self.page.add(
-                ft.Column(
+                ft.Row(
                     expand=True,
                     spacing=0,
-                    controls=_controls([body]),
+                    vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+                    controls=_controls([self.rail_container, self.main_container]),
                 )
             )
         else:
             self.page.update()
 
-    def _refresh_step_row(self) -> None:
-        items: list[ft.Control] = []
-        for idx, label in enumerate(STEP_LABELS):
-            if idx > 0:
-                items.append(
+    # ── Left Navigation Rail (Clean — no Bundled Assets footer box) ──────────
+
+    def _build_rail(self) -> ft.Control:
+        pal = self._pal
+
+        def nav_button(key: str, icon: Any, label: str, badge_text: str = "") -> ft.Control:
+            active = self.nav_mode == key
+            row_controls: list[ft.Control] = [
+                ft.Icon(icon, size=18, color=pal.accent if active else pal.dim),
+                ft.Text(
+                    label,
+                    size=13,
+                    weight=ft.FontWeight.W_600 if active else ft.FontWeight.W_500,
+                    color=pal.accent if active else pal.text,
+                    expand=True,
+                ),
+            ]
+            if badge_text:
+                row_controls.append(
                     ft.Container(
-                        width=28,
-                        height=2,
-                        bgcolor=self._pal.accent if idx <= self.step else self._pal.border,
+                        bgcolor=pal.chip_bg if active else pal.card,
+                        border=ft.Border.all(1, pal.border),
+                        border_radius=10,
+                        padding=ft.Padding.symmetric(horizontal=7, vertical=1),
+                        content=ft.Text(
+                            badge_text,
+                            size=11,
+                            weight=ft.FontWeight.W_600,
+                            color=pal.accent if active else pal.dim,
+                        ),
                     )
                 )
-            done = idx < self.step
-            active = idx == self.step
-            circle_bg = self._pal.accent if done or active else self._pal.border
-            circle_fg = self._pal.on_accent if done or active else self._pal.dim
-            circle_content = (
-                ft.Icon(ft.Icons.CHECK, size=14, color=self._pal.on_accent)
-                if done
-                else ft.Text(str(idx + 1), size=12, weight=ft.FontWeight.W_600, color=circle_fg)
+            return ft.Container(
+                bgcolor=pal.selected_bg if active else None,
+                border=ft.Border(
+                    left=ft.BorderSide(3, pal.accent if active else "transparent")
+                ),
+                border_radius=6,
+                padding=ft.Padding.symmetric(horizontal=12, vertical=10),
+                on_click=lambda _e, k=key: self._set_nav(k),
+                content=ft.Row(spacing=10, controls=row_controls),
             )
-            items.append(
-                ft.Column(
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    spacing=4,
+
+        def footer_button(icon: Any, label: str, on_click: Any) -> ft.Control:
+            return ft.Container(
+                border_radius=6,
+                padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+                on_click=_click(on_click),
+                content=ft.Row(
+                    spacing=10,
                     controls=[
-                        ft.Container(
-                            width=28,
-                            height=28,
-                            border_radius=14,
-                            bgcolor=circle_bg,
-                            alignment=ft.Alignment.CENTER,
-                            content=circle_content,
-                        ),
-                        ft.Text(
-                            label,
-                            size=11,
-                            weight=ft.FontWeight.W_600 if active else ft.FontWeight.NORMAL,
-                            color=self._pal.accent if active else self._pal.dim,
-                        ),
+                        ft.Icon(icon, size=17, color=pal.dim),
+                        ft.Text(label, size=12, color=pal.dim, weight=ft.FontWeight.W_500),
                     ],
-                )
+                ),
             )
-        self.step_row.controls = items
 
-    def _refresh_nav(self) -> None:
-        self.back_btn.disabled = self.step == WELCOME_STEP or self.busy
-        if self.step == CONVERT_STEP:
-            if self.busy:
-                self.next_btn.visible = False
-            elif self._conversion_succeeded():
-                self.next_btn.content = "Convert another"
-                self.next_btn.visible = True
-                self.next_btn.disabled = False
-            else:
-                self.next_btn.visible = False
-        elif self.step == OUTPUT_STEP:
-            self.next_btn.content = "Convert to G60"
-            self.next_btn.visible = True
-            self.next_btn.disabled = not self._step_valid(OUTPUT_STEP)
-        else:
-            self.next_btn.content = "Next"
-            self.next_btn.visible = True
-            self.next_btn.disabled = not self._step_valid(self.step)
+        batch_badge = str(len(self.batch_items)) if self.batch_items else ""
 
-    def _step_valid(self, step: int) -> bool:
-        if step == WELCOME_STEP:
-            return bool(self.templates)
-        if step == SOURCE_STEP:
-            return self._source_validation_error() is None
-        if step == FIRMWARE_STEP:
-            if not self.templates:
-                return False
-            try:
-                template = self._selected_template()
-            except ValueError:
-                return False
-            if self.format_mode == "urs":
-                return template.has_urs_pair
-            return True
-        if step == OUTPUT_STEP:
-            return bool(self.output_dir.strip())
-        return True
-
-    def _source_validation_error(self) -> str | None:
-        if not self.g30_path.strip():
-            return "Select a source file."
-        path = Path(self.g30_path)
-        if not path.is_file():
-            return "File not found."
-
-        expected_ext = ".urs" if self.format_mode == "urs" else ".xml"
-        if path.suffix.lower() != expected_ext:
-            label = "URS" if self.format_mode == "urs" else "XML"
-            return f"Select a {label} file for this conversion type."
-
-        try:
-            if self.format_mode == "urs":
-                parsed = parse_urs_file(path)
-                order_code = (parsed.order_code or "").upper()
-                if order_code.startswith("G60"):
-                    return "This file appears to be a G60 device export. Select a G30 .urs file."
-            else:
-                validate_g30_settings_xml(path)
-        except ValueError as exc:
-            return str(exc)
-        return None
-
-    def _build_header(self) -> ft.Control:
         return ft.Container(
-            padding=ft.Padding.only(bottom=4),
-            content=ft.Row(
+            padding=ft.Padding.symmetric(horizontal=10, vertical=16),
+            content=ft.Column(
+                expand=True,
                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                vertical_alignment=ft.CrossAxisAlignment.START,
                 controls=_controls([
                     ft.Column(
-                        spacing=2,
-                        expand=True,
-                        controls=[
-                            ft.Text(
-                                "G30 → G60 Converter",
-                                size=18,
-                                weight=ft.FontWeight.W_600,
-                                color=self._pal.navy,
-                            ),
-                            ft.Text(
-                                "Convert GE Multilin UR G30 relay settings for G60 import",
-                                size=12,
-                                color=self._pal.dim,
-                            ),
-                        ],
-                    ),
-                    ft.Row(
-                        spacing=4,
+                        spacing=16,
                         controls=_controls([
-                            ft.IconButton(
-                                icon=ft.Icons.DARK_MODE
-                                if not self._is_dark_effective()
-                                else ft.Icons.LIGHT_MODE,
-                                icon_size=20,
-                                tooltip="Switch to dark mode"
-                                if not self._is_dark_effective()
-                                else "Switch to light mode",
-                                style=ft.ButtonStyle(color=self._pal.dim),
-                                on_click=_click(self._toggle_theme),
-                            ),
-                            ft.IconButton(
-                                icon=ft.Icons.INFO_OUTLINE,
-                                icon_size=20,
-                                tooltip="About",
-                                style=ft.ButtonStyle(color=self._pal.dim),
-                                on_click=_click(self._show_about),
-                            ),
+                            # Brand header
                             ft.Container(
-                                bgcolor=self._pal.step_chip_bg,
-                                border_radius=16,
-                                padding=ft.Padding.symmetric(horizontal=12, vertical=4),
-                                content=ft.Text(
-                                    f"Step {self.step + 1} of {len(STEP_LABELS)}",
-                                    size=12,
-                                    color=self._pal.accent,
-                                    weight=ft.FontWeight.W_600,
+                                padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                                content=ft.Row(
+                                    spacing=10,
+                                    controls=[
+                                        ft.Container(
+                                            width=32,
+                                            height=32,
+                                            border_radius=8,
+                                            bgcolor=pal.accent,
+                                            alignment=ft.Alignment.CENTER,
+                                            content=ft.Text(
+                                                "UR",
+                                                size=13,
+                                                weight=ft.FontWeight.W_700,
+                                                color=pal.on_accent,
+                                            ),
+                                        ),
+                                        ft.Column(
+                                            spacing=1,
+                                            controls=[
+                                                ft.Text(
+                                                    "G30 → G60",
+                                                    size=14,
+                                                    weight=ft.FontWeight.W_700,
+                                                    color=pal.navy,
+                                                ),
+                                                ft.Text(
+                                                    f"v{self.version_info.version}",
+                                                    size=11,
+                                                    color=pal.dim,
+                                                ),
+                                            ],
+                                        ),
+                                    ],
                                 ),
+                            ),
+                            ft.Divider(height=1, color=pal.border),
+                            ft.Column(
+                                spacing=4,
+                                controls=_controls([
+                                    nav_button("single", ft.Icons.TRANSFORM, "Single Convert"),
+                                    nav_button("batch", ft.Icons.LAYERS_OUTLINED, "Batch Queue", batch_badge),
+                                    nav_button("templates", ft.Icons.MEMORY, "Base Templates"),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                    ft.Column(
+                        spacing=2,
+                        controls=_controls([
+                            ft.Divider(height=1, color=pal.border),
+                            footer_button(
+                                ft.Icons.LIGHT_MODE if self._is_dark_effective() else ft.Icons.DARK_MODE,
+                                "Light Mode" if self._is_dark_effective() else "Dark Mode",
+                                self._toggle_theme,
+                            ),
+                            footer_button(
+                                ft.Icons.BUG_REPORT_OUTLINED,
+                                "Send Error Log",
+                                self._manual_export_diagnostics,
+                            ),
+                            footer_button(
+                                ft.Icons.INFO_OUTLINE,
+                                "About & Changes",
+                                self._open_about_dialog,
                             ),
                         ]),
                     ),
@@ -514,928 +648,1627 @@ class ConverterWizard:
             ),
         )
 
-    def _conversion_succeeded(self) -> bool:
-        return bool(self._last_urs or self._last_xml) and not self.error_text
-
-    async def _on_back(self, _event: ft.ControlEvent) -> None:
-        if self.step > WELCOME_STEP and not self.busy:
-            self.step -= 1
-            self._render()
-
-    async def _on_next(self, _event: ft.ControlEvent) -> None:
-        if self.busy:
+    def _set_nav(self, key: str) -> None:
+        if self.single_busy or self.batch_busy:
             return
-        if self.step == CONVERT_STEP and self._conversion_succeeded():
-            self._reset_for_new_run()
-            return
-        if self.step == OUTPUT_STEP:
-            self.step = CONVERT_STEP
-            self._render()
-            self._start_convert()
-            return
-        if self._step_valid(self.step) and self.step < OUTPUT_STEP:
-            self.step += 1
-            self._render()
-
-    def _reset_for_new_run(self) -> None:
-        self.step = WELCOME_STEP
-        self.g30_path = ""
-        self.error_text = ""
-        self.log_text = ""
-        self._last_xml = None
-        self._last_html = None
-        self._last_urs = None
+        self.nav_mode = key
         self._render()
 
-    def _step_column(self, controls: list[ft.Control], *, scroll: bool = True) -> ft.Column:
-        return ft.Column(
-            spacing=12,
-            expand=True,
-            scroll=ft.ScrollMode.AUTO if scroll else ft.ScrollMode.HIDDEN,
-            controls=controls,
-        )
-
-    def _card(self, content: ft.Control, *, padding: int = 20) -> ft.Container:
+    def _card(self, content: ft.Control, *, padding: int = 16, border_color: str | None = None) -> ft.Container:
+        pal = self._pal
         return ft.Container(
-            bgcolor=self._pal.card,
-            border=ft.Border.all(1, self._pal.border),
-            border_radius=8,
+            bgcolor=pal.card,
+            border=ft.Border.all(1, border_color or pal.border),
+            border_radius=10,
             padding=padding,
             content=content,
         )
 
-    def _section_title(self, title: str, subtitle: str) -> ft.Column:
-        return ft.Column(
-            spacing=4,
-            controls=[
-                ft.Text(title, size=20, weight=ft.FontWeight.W_600, color=self._pal.text),
-                ft.Text(subtitle, size=13, color=self._pal.dim),
-            ],
+    def _pill(self, text: str, fg: str, bg: str) -> ft.Container:
+        return ft.Container(
+            bgcolor=bg,
+            border_radius=5,
+            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+            content=ft.Text(text, size=11, weight=ft.FontWeight.W_600, color=fg),
         )
 
-    def _build_step_content(self) -> ft.Control:
-        builders = (
-            self._build_welcome_step,
-            self._build_source_step,
-            self._build_firmware_step,
-            self._build_output_step,
-            self._build_convert_step,
-        )
-        return builders[self.step]()
-
-    def _build_welcome_step(self) -> ft.Control:
-        if not self.templates:
-            return self._card(
-                ft.Column(
-                    spacing=12,
-                    controls=[
-                        ft.Icon(ft.Icons.ERROR_OUTLINE, color=self._pal.error, size=32),
-                        ft.Text(
-                            "No G60 base templates found in the bundled bases/ folder.",
-                            color=self._pal.error,
-                            size=14,
-                        ),
-                        ft.Text(
-                            f"Expected location: {app_base_dir()}",
-                            size=12,
-                            color=self._pal.dim,
-                        ),
-                    ],
+    def _firmware_dropdown(self, *, disabled: bool = False) -> ft.Dropdown:
+        pal = self._pal
+        options = []
+        for idx, t in enumerate(self.templates):
+            tag = ""
+            if t.path.name == "G60 Base.xml":
+                tag = " (Default)"
+            elif idx == len(self.templates) - 1:
+                tag = " (Latest)"
+            pair_note = "" if t.has_urs_pair else " [XML only]"
+            options.append(
+                ft.DropdownOption(
+                    key=str(idx),
+                    text=f"Firmware {t.version}{tag}{pair_note}",
                 )
             )
-
-        def format_card(
-            mode: str,
-            title: str,
-            description: str,
-            badge: str,
-            recommended: bool = False,
-            fw_note: str = "",
-        ) -> ft.Container:
-            selected = self.format_mode == mode
-            border_color = self._pal.accent if selected else self._pal.border
-            bg = self._pal.selected_bg if selected else self._pal.card
-            badge_row_controls: list[ft.Control] = [
-                ft.Text(
-                    title,
-                    size=15,
-                    weight=ft.FontWeight.W_600,
-                    color=self._pal.text,
-                ),
-                ft.Container(
-                    bgcolor=self._pal.badge_accent_bg if recommended else self._pal.badge_muted_bg,
-                    border_radius=4,
-                    padding=ft.Padding.symmetric(horizontal=8, vertical=2),
-                    content=ft.Text(
-                        badge,
-                        size=10,
-                        weight=ft.FontWeight.W_700,
-                        color=self._pal.accent if recommended else self._pal.dim,
-                    ),
-                ),
-            ]
-            if fw_note:
-                badge_row_controls.append(
-                    ft.Container(
-                        bgcolor=self._pal.step_chip_bg,
-                        border_radius=4,
-                        padding=ft.Padding.symmetric(horizontal=8, vertical=2),
-                        content=ft.Text(
-                            fw_note,
-                            size=10,
-                            weight=ft.FontWeight.W_600,
-                            color=self._pal.dim,
-                        ),
-                    )
-                )
-            return ft.Container(
-                border=ft.Border.all(2 if selected else 1, border_color),
-                border_radius=8,
-                bgcolor=bg,
-                padding=14,
-                on_click=lambda _e, m=mode: self._set_format_mode(m),
-                content=ft.Row(
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    controls=[
-                        ft.Column(
-                            spacing=4,
-                            expand=True,
-                            controls=[
-                                ft.Row(
-                                    controls=badge_row_controls,
-                                    spacing=8,
-                                    wrap=True,
-                                ),
-                                ft.Text(description, size=13, color=self._pal.dim),
-                            ],
-                        ),
-                        ft.Icon(
-                            ft.Icons.RADIO_BUTTON_CHECKED if selected else ft.Icons.RADIO_BUTTON_OFF,
-                            color=self._pal.accent if selected else self._pal.dim,
-                        ),
-                    ],
-                ),
-            )
-
-        return self._step_column(
-            [
-                self._section_title(
-                    "Welcome",
-                    "This wizard walks you through converting a G30 relay export into G60 format.",
-                ),
-                self._card(
-                    ft.Column(
-                        spacing=10,
-                        controls=[
-                            ft.Text("What are you converting?", size=14, weight=ft.FontWeight.W_600),
-                            format_card(
-                                "urs",
-                                "URS device export",
-                                "Produces a .urs file ready to import in EnerVista on the G60.",
-                                "Recommended",
-                                recommended=True,
-                                fw_note="G30 FW 7.3x+",
-                            ),
-                            format_card(
-                                "xml",
-                                "XML settings export",
-                                "Produces G60 .xml plus an HTML conversion report for review.",
-                                "Advanced",
-                                fw_note="G30 FW pre-7.3x",
-                            ),
-                            ft.Container(
-                                bgcolor=self._pal.step_chip_bg,
-                                border_radius=8,
-                                padding=10,
-                                content=ft.Row(
-                                    spacing=8,
-                                    vertical_alignment=ft.CrossAxisAlignment.START,
-                                    controls=[
-                                        ft.Icon(ft.Icons.INFO_OUTLINE, size=18, color=self._pal.dim),
-                                        ft.Text(
-                                            "Use URS for G30 firmware 7.3x and newer. For older firmware "
-                                            "(5.x–7.2x), prefer the XML settings export — User Display "
-                                            "Pages are mapped more reliably.",
-                                            size=12,
-                                            color=self._pal.dim,
-                                            expand=True,
-                                        ),
-                                    ],
-                                ),
-                            ),
-                        ],
-                    ),
-                    padding=16,
-                ),
-                self._card(
-                    ft.Column(
-                        spacing=6,
-                        controls=[
-                            ft.Text("Before you begin", size=14, weight=ft.FontWeight.W_600),
-                            ft.Text(
-                                "1. Export your G30 settings from EnerVista (.urs for 7.3x+, or XML for older firmware).",
-                                size=13,
-                                color=self._pal.dim,
-                            ),
-                            ft.Text(
-                                "2. Know the target G60 firmware version you will load the file onto.",
-                                size=13,
-                                color=self._pal.dim,
-                            ),
-                            ft.Text(
-                                "3. After conversion, import the output into UR Setup on the G60.",
-                                size=13,
-                                color=self._pal.dim,
-                            ),
-                        ],
-                    ),
-                    padding=16,
-                ),
-            ],
-            scroll=False,
+        return ft.Dropdown(
+            value=str(self.selected_template_idx) if self.templates else None,
+            options=options,
+            dense=True,
+            disabled=disabled,
+            border_color=pal.border,
+            text_size=13,
+            width=235,
+            on_select=_click(self._on_select_firmware),
         )
 
-    def _set_format_mode(self, mode: str) -> None:
-        if mode == self.format_mode:
+    def _on_select_firmware(self, event: ft.ControlEvent) -> None:
+        try:
+            idx = int(event.control.value)
+        except (TypeError, ValueError):
             return
-        self.format_mode = mode
-        if self.g30_path:
-            expected = ".urs" if mode == "urs" else ".xml"
-            if Path(self.g30_path).suffix.lower() != expected:
-                self.g30_path = ""
-        self._render()
+        if 0 <= idx < len(self.templates):
+            self.selected_template_idx = idx
+            if self.single_info is not None:
+                self.single_info = inspect_g30_file(
+                    self.single_info.path, target_fw=self._selected_template().version
+                )
+            self._render()
 
-    def _build_source_step(self) -> ft.Control:
-        path = Path(self.g30_path) if self.g30_path else None
-        validation_error = self._source_validation_error() if self.g30_path else None
-        valid = validation_error is None and bool(path and path.is_file())
-        expected = ".urs" if self.format_mode == "urs" else ".xml"
-        picker_ext = "urs" if self.format_mode == "urs" else "xml"
+    # ── Main View Router ─────────────────────────────────────────────────────
 
-        drop_border = self._pal.accent if valid else self._pal.border
-        drop_bg = self._pal.selected_bg if valid else self._pal.dropzone_bg
-
-        summary: list[ft.Control] = []
-        if valid and path is not None:
-            summary.append(
-                self._card(
-                    ft.Row(
+    def _build_main_view(self) -> ft.Control:
+        if not self.templates:
+            return ft.Container(
+                padding=32,
+                content=self._card(
+                    ft.Column(
+                        spacing=8,
                         controls=[
-                            ft.Icon(ft.Icons.INSERT_DRIVE_FILE, color=self._pal.accent),
-                            ft.Column(
-                                expand=True,
-                                spacing=2,
-                                controls=[
-                                    ft.Text(path.name, size=14, weight=ft.FontWeight.W_600),
-                                    ft.Text(
-                                        f"{_human_size(path.stat().st_size)} · {path.parent}",
-                                        size=12,
-                                        color=self._pal.dim,
-                                    ),
-                                ],
-                            ),
-                            ft.Icon(ft.Icons.CHECK_CIRCLE, color=self._pal.ok),
+                            ft.Text("No G60 base templates found.", size=16, weight=ft.FontWeight.W_600, color=self._pal.error),
+                            ft.Text(f"Expected G60 Base*.xml under {app_base_dir()}", size=13, color=self._pal.dim),
                         ],
-                    ),
-                    padding=14,
-                )
+                    )
+                ),
             )
-        elif self.g30_path and validation_error:
-            summary.append(
-                ft.Text(
-                    validation_error,
-                    size=13,
-                    color=self._pal.error,
-                )
-            )
+        if self.nav_mode == "batch":
+            return self._build_batch_view()
+        if self.nav_mode == "templates":
+            return self._build_templates_view()
+        return self._build_single_view()
 
-        async def browse(_event: ft.ControlEvent) -> None:
+    # ── VIEW 1: SINGLE CONVERT ───────────────────────────────────────────────
+
+    def _build_single_view(self) -> ft.Control:
+        pal = self._pal
+        template = self._selected_template()
+        info = self.single_info
+        valid_source = info is not None and not info.error
+        urs_blocked = valid_source and info.fmt == "urs" and not template.has_urs_pair
+
+        async def browse_single(_e: ft.ControlEvent) -> None:
             files = await self.file_picker.pick_files(
-                dialog_title=f"Select G30 source file ({picker_ext.upper()})",
+                dialog_title="Select G30 source file (.urs or .xml)",
                 file_type=ft.FilePickerFileType.CUSTOM,
-                allowed_extensions=[picker_ext],
+                allowed_extensions=["urs", "xml"],
                 allow_multiple=False,
             )
             if files and files[0].path:
-                self.g30_path = files[0].path
+                self.single_info = inspect_g30_file(Path(files[0].path), target_fw=template.version)
+                self.single_error = ""
+                self.single_log = ""
+                self.single_output = None
+                self.single_report = None
+                self.single_verification = None
+                self.single_vr_path = None
+                self.single_stats = None
+                self.diagnostics.log("INFO", f"Selected single source: {self.single_info.path.name}")
                 self._render()
 
-        return ft.Column(
-            scroll=ft.ScrollMode.AUTO,
-            spacing=16,
-            controls=[
-                self._section_title(
-                    "Select source file",
-                    f"Choose the G30 {expected} export from EnerVista.",
-                ),
-                ft.Container(
-                    border=ft.Border.all(2, drop_border),
-                    border_radius=8,
-                    bgcolor=drop_bg,
-                    padding=28,
-                    on_click=_click(browse),
-                    content=ft.Column(
-                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                        spacing=10,
-                        controls=[
-                            ft.Icon(ft.Icons.UPLOAD_FILE, size=40, color=self._pal.accent),
-                            ft.Text(
-                                f"Click to browse for a G30 {expected} file",
-                                size=15,
-                                weight=ft.FontWeight.W_600,
-                                text_align=ft.TextAlign.CENTER,
-                            ),
-                            ft.Text(
-                                "Export from EnerVista: Device → Export → URS format"
-                                if self.format_mode == "urs"
-                                else "UR Setup settings XML export",
-                                size=12,
-                                color=self._pal.dim,
-                                text_align=ft.TextAlign.CENTER,
-                            ),
-                        ],
-                    ),
-                ),
-                *summary,
-            ],
-        )
-
-    def _build_firmware_step(self) -> ft.Control:
-        cards: list[ft.Control] = []
-        for idx, template in enumerate(self.templates):
-            selected = idx == self.selected_template_idx
-            urs_ok = template.has_urs_pair
-            disabled = self.format_mode == "urs" and not urs_ok
-            border_color = self._pal.accent if selected else self._pal.border
-            bg = self._pal.selected_bg if selected else self._pal.card
-
-            status_icon = ft.Icons.CHECK_CIRCLE if urs_ok else ft.Icons.WARNING_AMBER_ROUNDED
-            status_color = self._pal.ok if urs_ok else self._pal.warn
-            urs_path = template.urs_path
-            status_text = (
-                f"URS base available ({urs_path.name})"
-                if urs_ok and urs_path is not None
-                else "No paired .urs base — URS conversion unavailable"
-            )
-
-            cards.append(
-                ft.Container(
-                    border=ft.Border.all(2 if selected else 1, border_color),
-                    border_radius=8,
-                    bgcolor=bg if not disabled else self._pal.disabled_bg,
-                    opacity=0.55 if disabled else 1.0,
-                    padding=14,
-                    on_click=None if disabled else lambda _e, i=idx: self._select_template(i),
-                    content=ft.Row(
-                        controls=[
-                            ft.Column(
-                                expand=True,
-                                spacing=4,
-                                controls=[
-                                    ft.Text(
-                                        f"Firmware {template.version or 'unknown'}",
-                                        size=15,
-                                        weight=ft.FontWeight.W_600,
-                                    ),
-                                    ft.Text(
-                                        template.order_code or template.path.name,
-                                        size=12,
-                                        color=self._pal.dim,
-                                    ),
-                                    ft.Row(
-                                        spacing=6,
-                                        controls=[
-                                            ft.Icon(status_icon, size=16, color=status_color),
-                                            ft.Text(status_text, size=12, color=status_color),
-                                        ],
-                                    ),
-                                ],
-                            ),
-                            ft.Icon(
-                                ft.Icons.RADIO_BUTTON_CHECKED if selected else ft.Icons.RADIO_BUTTON_OFF,
-                                color=self._pal.accent if selected else self._pal.dim,
-                            ),
-                        ],
-                    ),
-                )
-            )
-
-        return ft.Column(
-            scroll=ft.ScrollMode.AUTO,
-            spacing=16,
-            controls=[
-                self._section_title(
-                    "Choose target firmware",
-                    "Pick the G60 firmware version you will load the converted settings onto.",
-                ),
-                ft.Column(spacing=10, controls=cards),
-            ],
-        )
-
-    def _select_template(self, idx: int) -> None:
-        self.selected_template_idx = idx
-        self._render()
-
-    def _build_output_step(self) -> ft.Control:
-        g30 = Path(self.g30_path)
-        try:
-            template = self._selected_template()
-            fw_label = f"Firmware {template.version}"
-        except ValueError:
-            fw_label = "—"
-
-        output_hint = (
-            "G60 .urs (EnerVista-ready)"
-            if self.format_mode == "urs"
-            else "G60 .xml + HTML conversion report"
-        )
-
-        async def browse_output(_event: ft.ControlEvent) -> None:
+        async def browse_single_out(_e: ft.ControlEvent) -> None:
             directory = await self.file_picker.get_directory_path(
                 dialog_title="Select output folder",
-                initial_directory=self.output_dir or None,
+                initial_directory=self.single_out_dir or None,
             )
             if directory:
-                self.output_dir = directory
+                self.single_out_dir = directory
                 self._render()
 
-        return ft.Column(
-            scroll=ft.ScrollMode.AUTO,
-            spacing=16,
-            controls=_controls([
-                self._section_title(
-                    "Output location",
-                    "Choose where the converted file should be saved.",
-                ),
-                ft.Row(
-                    controls=_controls([
-                        ft.TextField(
-                            value=self.output_dir,
-                            expand=True,
-                            read_only=True,
-                            border_color=self._pal.border,
-                            on_change=lambda e: None,
-                        ),
-                        ft.OutlinedButton(content="Browse…", on_click=_click(browse_output)),
-                    ]),
-                ),
-                self._card(
-                    ft.Column(
-                        spacing=10,
+        # Left card: Source G30
+        if info is None:
+            source_body = ft.Column(
+                spacing=10,
+                controls=_controls([
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         controls=[
-                            ft.Text("Review", size=14, weight=ft.FontWeight.W_600),
-                            self._review_row("Source", g30.name),
-                            self._review_row("Target firmware", fw_label),
-                            self._review_row("Output", output_hint),
-                            self._review_row("Folder", self.output_dir),
+                            ft.Text("SOURCE · G30", size=11, weight=ft.FontWeight.W_700, color=pal.dim),
+                            self._pill(".URS / .XML Auto-Detect", pal.accent, pal.chip_bg),
                         ],
                     ),
-                ),
-            ]),
-        )
-
-    def _review_row(self, label: str, value: str) -> ft.Row:
-        return ft.Row(
-            controls=[
-                ft.Text(label, width=130, size=13, color=self._pal.dim),
-                ft.Text(value, expand=True, size=13, color=self._pal.text),
-            ],
-        )
-
-    def _build_convert_step(self) -> ft.Control:
-        if self.busy:
-            return ft.Container(
-                alignment=ft.Alignment.CENTER,
-                expand=True,
-                content=ft.Column(
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    spacing=16,
-                    controls=[
-                        ft.ProgressRing(width=48, height=48, color=self._pal.accent),
-                        ft.Text("Converting settings…", size=18, weight=ft.FontWeight.W_600),
-                        ft.Text("This may take a moment for large device files.", size=13, color=self._pal.dim),
-                    ],
-                ),
-            )
-
-        if self.error_text:
-            return ft.Column(
-                scroll=ft.ScrollMode.AUTO,
-                spacing=16,
-                controls=_controls([
-                    ft.Container(
-                        alignment=ft.Alignment.CENTER,
-                        content=ft.Column(
-                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                            spacing=8,
-                            controls=[
-                                ft.Icon(ft.Icons.ERROR_OUTLINE, size=48, color=self._pal.error),
-                                ft.Text("Conversion failed", size=20, weight=ft.FontWeight.W_600, color=self._pal.error),
-                                ft.Text(self.error_text, size=13, color=self._pal.dim, text_align=ft.TextAlign.CENTER),
-                            ],
-                        ),
+                    ft.Text("No source file selected", size=15, weight=ft.FontWeight.W_600, color=pal.text),
+                    ft.Text(
+                        "Browse for a G30 .urs device export or UR Setup .xml export.",
+                        size=12,
+                        color=pal.dim,
                     ),
-                    self._log_expansion(),
                     ft.Row(
                         controls=_controls([
                             ft.OutlinedButton(
-                                content="Back to output",
-                                on_click=_click(self._back_from_failure),
+                                content="Browse File…",
+                                icon=ft.Icons.UPLOAD_FILE,
+                                disabled=self.single_busy,
+                                on_click=_click(browse_single),
+                            )
+                        ])
+                    ),
+                ]),
+            )
+        elif info.error:
+            source_body = ft.Column(
+                spacing=8,
+                controls=_controls([
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Text("SOURCE · G30", size=11, weight=ft.FontWeight.W_700, color=pal.dim),
+                            self._pill("Invalid Source", pal.error, pal.error_bg),
+                        ],
+                    ),
+                    ft.Text(info.path.name, size=14, weight=ft.FontWeight.W_600, color=pal.text, overflow=ft.TextOverflow.ELLIPSIS),
+                    ft.Text(info.error, size=12, color=pal.error),
+                    ft.OutlinedButton(
+                        content="Choose Another File…",
+                        icon=ft.Icons.UPLOAD_FILE,
+                        disabled=self.single_busy,
+                        on_click=_click(browse_single),
+                    ),
+                ]),
+            )
+        else:
+            source_body = ft.Column(
+                spacing=8,
+                controls=_controls([
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Text("SOURCE · G30", size=11, weight=ft.FontWeight.W_700, color=pal.dim),
+                            self._pill(
+                                f"{info.fmt.upper()} · FW {info.g30_fw or '?'}",
+                                pal.accent,
+                                pal.chip_bg,
+                            ),
+                        ],
+                    ),
+                    ft.Text(
+                        info.path.name,
+                        size=14,
+                        weight=ft.FontWeight.W_700,
+                        color=pal.text,
+                        overflow=ft.TextOverflow.ELLIPSIS,
+                    ),
+                    ft.Text(
+                        f"{info.order_code or '(order code unavailable)'}  ·  {info.register_count:,} regs  ·  {_human_size(info.size_bytes)}",
+                        size=11,
+                        font_family="Consolas",
+                        color=pal.dim,
+                        overflow=ft.TextOverflow.ELLIPSIS,
+                    ),
+                    ft.Row(
+                        spacing=8,
+                        controls=_controls([
+                            ft.OutlinedButton(
+                                content="Change File…",
+                                icon=ft.Icons.FOLDER_OPEN,
+                                disabled=self.single_busy,
+                                on_click=_click(browse_single),
                             ),
                         ]),
                     ),
                 ]),
             )
 
-        result_name = (
-            self._last_urs.name
-            if self._last_urs
-            else self._last_xml.name
-            if self._last_xml
-            else "output"
+        # Right card: Target G60
+        expected_out = (
+            f"{predict_output_stem(info, template)}.{info.fmt}"
+            if valid_source and info is not None
+            else "Select a G30 file to preview output"
         )
-        actions: list[ft.Control] = [
-            ft.FilledButton(
-                content="Open converted file",
-                icon=ft.Icons.FOLDER_OPEN,
-                on_click=lambda _e: self._open_result(),
-            ),
-            ft.OutlinedButton(
-                content="Open output folder",
-                on_click=lambda _e: self._open_output(),
-            ),
-        ]
-        if self._last_html:
-            actions.append(
-                ft.OutlinedButton(
-                    content="Open HTML report",
-                    on_click=lambda _e: self._open_report(),
-                )
-            )
-        if self._verification_report_path and self._verification_report_path.is_file():
-            actions.append(
-                ft.OutlinedButton(
-                    content="Open verification report",
-                    on_click=lambda _e: self._open_verification_report(),
-                )
-            )
+        can_convert = valid_source and not urs_blocked and not self.single_busy and bool(self.single_out_dir.strip())
 
-        verify_card = self._build_verification_card()
-        return ft.Column(
-            scroll=ft.ScrollMode.AUTO,
-            spacing=16,
+        target_body = ft.Column(
+            spacing=8,
             controls=_controls([
-                ft.Container(
-                    alignment=ft.Alignment.CENTER,
-                    content=ft.Column(
-                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                        spacing=8,
-                        controls=[
-                            ft.Icon(ft.Icons.CHECK_CIRCLE, size=56, color=self._pal.ok),
-                            ft.Text("Conversion complete", size=22, weight=ft.FontWeight.W_600, color=self._pal.ok),
-                            ft.Text(result_name, size=15, weight=ft.FontWeight.W_600),
-                            ft.Text(f"Saved to {self.output_dir}", size=13, color=self._pal.dim),
-                        ],
-                    ),
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=_controls([
+                        ft.Text("TARGET · G60", size=11, weight=ft.FontWeight.W_700, color=pal.dim),
+                        self._firmware_dropdown(disabled=self.single_busy),
+                    ]),
                 ),
-                *([verify_card] if verify_card is not None else []),
-                self._card(
-                    ft.Column(
-                        spacing=8,
-                        controls=[
-                            ft.Text("Next steps", size=14, weight=ft.FontWeight.W_600),
-                            ft.Text(
-                                "1. Open the converted file in UR Setup on your G60 relay.",
-                                size=13,
-                                color=self._pal.dim,
-                            ),
-                            ft.Text(
-                                "2. Review any warnings in the HTML report before commissioning."
-                                if self._last_html
-                                else "2. Verify settings in EnerVista before commissioning.",
-                                size=13,
-                                color=self._pal.dim,
-                            ),
-                            ft.Text(
-                                "3. Confirm there are zero Invalid Settings after import.",
-                                size=13,
-                                color=self._pal.dim,
-                            ),
-                        ],
-                    ),
-                    padding=16,
+                ft.Text(
+                    expected_out,
+                    size=14,
+                    weight=ft.FontWeight.W_700,
+                    color=pal.text if valid_source else pal.dim,
+                    overflow=ft.TextOverflow.ELLIPSIS,
                 ),
-                ft.Row(wrap=True, spacing=10, controls=actions),
-                self._log_expansion(),
+                ft.Text(
+                    f"{template.order_code}  ·  + _OR.html conversion report",
+                    size=11,
+                    font_family="Consolas",
+                    color=pal.dim,
+                    overflow=ft.TextOverflow.ELLIPSIS,
+                ),
+                ft.Row(
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=_controls([
+                        ft.Container(
+                            expand=True,
+                            bgcolor=pal.background,
+                            border=ft.Border.all(1, pal.border),
+                            border_radius=6,
+                            padding=ft.Padding.symmetric(horizontal=10, vertical=7),
+                            content=ft.Text(
+                                self.single_out_dir,
+                                size=11,
+                                font_family="Consolas",
+                                color=pal.dim,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                            ),
+                        ),
+                        ft.OutlinedButton(
+                            content="Folder…",
+                            disabled=self.single_busy,
+                            on_click=_click(browse_single_out),
+                        ),
+                        ft.FilledButton(
+                            content="Converting…" if self.single_busy else "Run Conversion",
+                            icon=ft.Icons.PLAY_ARROW if not self.single_busy else None,
+                            disabled=not can_convert,
+                            on_click=_click(self._start_single_convert),
+                        ),
+                    ]),
+                ),
             ]),
         )
 
-    def _build_verification_card(self) -> ft.Control | None:
-        verification = self._verification
-        if verification is None:
-            return None
-
-        if verification.ok:
-            return self._card(
-                ft.Row(
-                    spacing=10,
-                    controls=[
-                        ft.Icon(ft.Icons.VERIFIED, color=self._pal.ok),
-                        ft.Column(
-                            expand=True,
-                            spacing=4,
-                            controls=[
-                                ft.Text(
-                                    "Output verification passed",
-                                    size=14,
-                                    weight=ft.FontWeight.W_600,
-                                    color=self._pal.ok,
-                                ),
-                                ft.Text(
-                                    verification.format_short(),
-                                    size=13,
-                                    color=self._pal.dim,
-                                ),
-                            ],
-                        ),
-                    ],
-                ),
-                padding=14,
-            )
-
-        report_buttons: list[ft.Control] = [
-            ft.OutlinedButton(
-                content="Save verification report",
-                icon=ft.Icons.SAVE_ALT,
-                on_click=_click(self._save_verification_report),
-            ),
-        ]
-        if self._verification_report_path and self._verification_report_path.is_file():
-            report_buttons.append(
-                ft.OutlinedButton(
-                    content="Open saved report",
-                    icon=ft.Icons.DESCRIPTION_OUTLINED,
-                    on_click=_click(self._open_verification_report),
+        # Status notice banner
+        banners: list[ft.Control] = []
+        if urs_blocked:
+            banners.append(
+                self._status_banner(
+                    ft.Icons.WARNING_AMBER_ROUNDED,
+                    f"Firmware {template.version} has no paired .urs template — choose another target firmware or use an XML source.",
+                    pal.warn,
+                    pal.warn_bg,
                 )
             )
+        elif valid_source and info is not None:
+            if info.csv_status == "exact":
+                banners.append(self._status_banner(ft.Icons.CHECK_CIRCLE_OUTLINE, info.csv_note, pal.ok, pal.ok_bg))
+            elif info.csv_status == "fallback":
+                banners.append(self._status_banner(ft.Icons.WARNING_AMBER_ROUNDED, info.csv_note, pal.warn, pal.warn_bg))
+            elif info.csv_status == "xml":
+                banners.append(self._status_banner(ft.Icons.INFO_OUTLINE, info.csv_note, pal.accent, pal.chip_bg))
 
-        return self._card(
-            ft.Column(
-                spacing=8,
-                controls=[
+        # Lower Tabbed Inspector
+        inspector_card = self._build_single_inspector(template)
+
+        return ft.Container(
+            padding=ft.Padding.symmetric(horizontal=24, vertical=20),
+            content=ft.Column(
+                expand=True,
+                spacing=14,
+                scroll=ft.ScrollMode.AUTO,
+                controls=_controls([
                     ft.Row(
-                        spacing=10,
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         controls=[
-                            ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, color=self._pal.warn),
                             ft.Column(
-                                expand=True,
-                                spacing=4,
+                                spacing=2,
                                 controls=[
+                                    ft.Text("Single File Conversion", size=20, weight=ft.FontWeight.W_700, color=pal.navy),
                                     ft.Text(
-                                        "Output verification found mismatches",
-                                        size=14,
-                                        weight=ft.FontWeight.W_600,
-                                        color=self._pal.warn,
-                                    ),
-                                    ft.Text(
-                                        verification.format_short(),
-                                        size=13,
-                                        color=self._pal.dim,
+                                        "Select a G30 .urs or .xml file, pick your target G60 firmware, and convert with full HTML report + verification.",
+                                        size=12,
+                                        color=pal.dim,
                                     ),
                                 ],
                             ),
                         ],
                     ),
-                    ft.Text(
-                        "Some written values differ from what the converter expected. "
-                        "Expand the list below or save a report before importing to the relay.",
-                        size=13,
-                        color=self._pal.dim,
-                    ),
-                    ft.ExpansionTile(
-                        title=ft.Text(
-                            f"Show all {len(verification.mismatches):,} mismatch(es)",
-                            size=13,
-                            color=self._pal.text,
-                        ),
-                        controls=[
+                    ft.Row(
+                        spacing=10,
+                        vertical_alignment=ft.CrossAxisAlignment.START,
+                        controls=_controls([
+                            ft.Container(expand=5, content=self._card(source_body, padding=16)),
                             ft.Container(
-                                bgcolor=self._pal.log_bg,
-                                border_radius=6,
-                                padding=12,
-                                content=ft.Column(
-                                    scroll=ft.ScrollMode.AUTO,
-                                    height=220,
-                                    controls=[
-                                        ft.Text(
-                                            verification.format_mismatch_details(),
-                                            font_family="Consolas",
-                                            size=11,
-                                            color=self._pal.text,
-                                            selectable=True,
-                                        ),
-                                    ],
+                                padding=ft.Padding.only(top=52),
+                                content=ft.Container(
+                                    width=32,
+                                    height=32,
+                                    border_radius=16,
+                                    bgcolor=pal.card,
+                                    border=ft.Border.all(1, pal.border),
+                                    alignment=ft.Alignment.CENTER,
+                                    content=ft.Icon(ft.Icons.ARROW_FORWARD, size=18, color=pal.accent),
                                 ),
+                            ),
+                            ft.Container(expand=6, content=self._card(target_body, padding=16)),
+                        ]),
+                    ),
+                    *banners,
+                    inspector_card,
+                ]),
+            ),
+        )
+
+    def _status_banner(self, icon: Any, text: str, fg: str, bg: str) -> ft.Container:
+        return ft.Container(
+            bgcolor=bg,
+            border=ft.Border.all(1, fg),
+            border_radius=8,
+            padding=ft.Padding.symmetric(horizontal=12, vertical=9),
+            content=ft.Row(
+                spacing=8,
+                controls=[
+                    ft.Icon(icon, size=17, color=fg),
+                    ft.Text(text, size=12, color=fg, expand=True),
+                ],
+            ),
+        )
+
+    def _build_single_inspector(self, template: BaseTemplateInfo) -> ft.Control:
+        pal = self._pal
+
+        def tab_btn(key: str, label: str) -> ft.Control:
+            active = self.inspector_tab == key
+            return ft.Container(
+                padding=ft.Padding.symmetric(horizontal=14, vertical=10),
+                border=ft.Border(
+                    bottom=ft.BorderSide(2, pal.accent if active else "transparent")
+                ),
+                on_click=lambda _e, k=key: self._set_inspector_tab(k),
+                content=ft.Text(
+                    label,
+                    size=12,
+                    weight=ft.FontWeight.W_600 if active else ft.FontWeight.W_500,
+                    color=pal.accent if active else pal.dim,
+                ),
+            )
+
+        body: ft.Control
+        if self.inspector_tab == "verify":
+            body = self._build_single_verify_tab()
+        elif self.inspector_tab == "mapping":
+            body = self._build_single_mapping_tab(template)
+        else:
+            body = ft.Container(
+                bgcolor=pal.log_bg,
+                border_radius=6,
+                padding=12,
+                content=ft.Column(
+                    scroll=ft.ScrollMode.AUTO,
+                    height=240,
+                    controls=[
+                        ft.Text(
+                            self.single_log or "(No conversion log yet — run a conversion to see full output.)",
+                            font_family="Consolas",
+                            size=11,
+                            color=pal.text if self.single_log else pal.dim,
+                            selectable=True,
+                        )
+                    ],
+                ),
+            )
+
+        return ft.Container(
+            bgcolor=pal.card,
+            border=ft.Border.all(1, pal.border),
+            border_radius=10,
+            content=ft.Column(
+                spacing=0,
+                controls=_controls([
+                    ft.Container(
+                        bgcolor=pal.sidebar,
+                        border=ft.Border(bottom=ft.BorderSide(1, pal.border)),
+                        border_radius=ft.BorderRadius.only(top_left=9, top_right=9),
+                        padding=ft.Padding.symmetric(horizontal=8),
+                        content=ft.Row(
+                            spacing=4,
+                            controls=_controls([
+                                tab_btn("verify", "Verification & Output"),
+                                tab_btn("mapping", "Mapping & Details"),
+                                tab_btn("log", "Console Log"),
+                            ]),
+                        ),
+                    ),
+                    ft.Container(padding=16, content=body),
+                ]),
+            ),
+        )
+
+    def _set_inspector_tab(self, tab: str) -> None:
+        self.inspector_tab = tab
+        self._render()
+
+    def _build_single_verify_tab(self) -> ft.Control:
+        pal = self._pal
+        if self.single_busy:
+            return ft.Container(
+                padding=32,
+                alignment=ft.Alignment.CENTER,
+                content=ft.Column(
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=12,
+                    controls=[
+                        ft.ProgressRing(width=36, height=36, color=pal.accent),
+                        ft.Text("Converting settings, generating HTML report & verifying registers…", size=13, weight=ft.FontWeight.W_600),
+                    ],
+                ),
+            )
+
+        if self.single_error:
+            return ft.Column(
+                spacing=12,
+                controls=_controls([
+                    self._status_banner(ft.Icons.ERROR_OUTLINE, f"Conversion failed: {self.single_error}", pal.error, pal.error_bg),
+                    ft.Row(
+                        spacing=8,
+                        controls=_controls([
+                            ft.FilledButton(
+                                content="Email Diagnostic ZIP",
+                                icon=ft.Icons.EMAIL_OUTLINED,
+                                on_click=_click(self._reopen_last_error_dialog),
+                            ),
+                            ft.OutlinedButton(
+                                content="View Console Log",
+                                on_click=lambda _e: self._set_inspector_tab("log"),
+                            ),
+                        ]),
+                    ),
+                ]),
+            )
+
+        if self.single_verification is None:
+            return ft.Container(
+                padding=24,
+                alignment=ft.Alignment.CENTER,
+                content=ft.Column(
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=6,
+                    controls=[
+                        ft.Icon(ft.Icons.VERIFIED_USER_OUTLINED, size=34, color=pal.dim),
+                        ft.Text("Ready to convert", size=14, weight=ft.FontWeight.W_600, color=pal.text),
+                        ft.Text(
+                            "Every conversion writes an _OR.html review report beside the output file and verifies every register on disk.",
+                            size=12,
+                            color=pal.dim,
+                            text_align=ft.TextAlign.CENTER,
+                        ),
+                    ],
+                ),
+            )
+
+        ver = self.single_verification
+        actions: list[ft.Control] = []
+        if self.single_output and self.single_output.is_file():
+            actions.append(
+                ft.FilledButton(
+                    content=f"Open {self.single_output.suffix.upper().lstrip('.')} File",
+                    icon=ft.Icons.DESCRIPTION_OUTLINED,
+                    on_click=lambda _e: os.startfile(self.single_output) if self.single_output else None,
+                )
+            )
+        if self.single_report and self.single_report.is_file():
+            actions.append(
+                ft.OutlinedButton(
+                    content="Open HTML Report",
+                    icon=ft.Icons.ASSESSMENT_OUTLINED,
+                    on_click=lambda _e: webbrowser.open(self.single_report.as_uri()) if self.single_report else None,
+                )
+            )
+        actions.append(
+            ft.OutlinedButton(
+                content="Open Output Folder",
+                icon=ft.Icons.FOLDER_OPEN,
+                on_click=lambda _e: reveal_in_explorer(self.single_output or Path(self.single_out_dir)),
+            )
+        )
+        if not ver.ok:
+            actions.append(
+                ft.OutlinedButton(
+                    content="Email Diagnostic ZIP",
+                    icon=ft.Icons.EMAIL_OUTLINED,
+                    on_click=_click(self._reopen_last_error_dialog),
+                )
+            )
+
+        def kpi(title: str, val: str, sub: str, color: str | None = None) -> ft.Control:
+            return ft.Container(
+                expand=True,
+                bgcolor=pal.background,
+                border=ft.Border.all(1, pal.border),
+                border_radius=8,
+                padding=12,
+                content=ft.Column(
+                    spacing=2,
+                    controls=[
+                        ft.Text(title, size=11, color=pal.dim),
+                        ft.Text(val, size=18, weight=ft.FontWeight.W_700, font_family="Consolas", color=color or pal.text),
+                        ft.Text(sub, size=11, color=pal.dim),
+                    ],
+                ),
+            )
+
+        dropped_str = f"{self.single_stats.dropped_g30:,}" if self.single_stats else "See HTML"
+        adj_sub = f"{self.single_stats.auto_adjusted:,} auto-adjusted" if self.single_stats else "G30 → G60"
+
+        controls_list: list[ft.Control] = [
+            self._status_banner(
+                ft.Icons.VERIFIED if ver.ok else ft.Icons.WARNING_AMBER_ROUNDED,
+                (
+                    f"Verification PASSED — {ver.registers_checked:,} registers match expected values on disk (0 mismatches)."
+                    if ver.ok
+                    else f"Verification found {len(ver.mismatches):,} mismatch(es) out of {ver.registers_checked:,} registers — review before relay import."
+                ),
+                pal.ok if ver.ok else pal.warn,
+                pal.ok_bg if ver.ok else pal.warn_bg,
+            ),
+            ft.Row(
+                spacing=10,
+                controls=_controls([
+                    kpi("Verified on Disk", f"{ver.registers_checked:,}", "0 mismatches" if ver.ok else f"{len(ver.mismatches)} mismatches", pal.ok if ver.ok else pal.warn),
+                    kpi("Transferred", f"{ver.transferred_verified:,}", adj_sub),
+                    kpi("G60 Defaults", f"{ver.defaults_verified:,}", "G60-only registers"),
+                    kpi("G30 Dropped", dropped_str, "Not in G60 template"),
+                ]),
+            ),
+            ft.Row(wrap=True, spacing=8, controls=actions),
+        ]
+
+        if not ver.ok:
+            controls_list.append(
+                ft.Container(
+                    bgcolor=pal.log_bg,
+                    border_radius=6,
+                    padding=10,
+                    content=ft.Column(
+                        scroll=ft.ScrollMode.AUTO,
+                        height=150,
+                        controls=[
+                            ft.Text(
+                                ver.format_mismatch_details(),
+                                font_family="Consolas",
+                                size=11,
+                                color=pal.text,
+                                selectable=True,
+                            )
+                        ],
+                    ),
+                )
+            )
+
+        return ft.Column(spacing=12, controls=controls_list)
+
+    def _build_single_mapping_tab(self, template: BaseTemplateInfo) -> ft.Control:
+        pal = self._pal
+        info = self.single_info
+        out_name = f"{predict_output_stem(info, template)}.{info.fmt}" if info and not info.error else "—"
+        rep_name = f"{predict_output_stem(info, template)}_OR.html" if info and not info.error else "—"
+        enc = "Latin-1 · Windows CRLF" if (info and info.fmt == "urs") else "UTF-16 LE XML + UTF-8 HTML"
+        return ft.Row(
+            spacing=14,
+            vertical_alignment=ft.CrossAxisAlignment.START,
+            controls=_controls([
+                ft.Container(
+                    expand=True,
+                    bgcolor=pal.background,
+                    border=ft.Border.all(1, pal.border),
+                    border_radius=8,
+                    padding=14,
+                    content=ft.Column(
+                        spacing=6,
+                        controls=[
+                            ft.Text("Active Conversion Rules", size=13, weight=ft.FontWeight.W_600),
+                            ft.Text("• Composite register key matching: (labelID, group, module, item, bit)", size=12, color=pal.dim),
+                            ft.Text("• FlexLogic syntax opcode widening (with > 0xFFFF wide-code guard)", size=12, color=pal.dim),
+                            ft.Text("• Hardware-address operand suffix matching (e.g. H7a, H8a, VO1–VO96)", size=12, color=pal.dim),
+                            ft.Text("• Assign-VO base shift (12800+n → 3276800+n) with site VO labels", size=12, color=pal.dim),
+                            ft.Text("• IPv4 packed uint32 (URS) / width-3 dotted-quad (XML) preservation", size=12, color=pal.dim),
+                            ft.Text("• User-Display item +0x40000 remapping via IEC61850 CSV join or EnumType 10013", size=12, color=pal.dim),
+                        ],
+                    ),
+                ),
+                ft.Container(
+                    expand=True,
+                    bgcolor=pal.background,
+                    border=ft.Border.all(1, pal.border),
+                    border_radius=8,
+                    padding=14,
+                    content=ft.Column(
+                        spacing=6,
+                        controls=[
+                            ft.Text("Planned Output Artifacts", size=13, weight=ft.FontWeight.W_600),
+                            ft.Text(f"Output file   : {out_name}", size=12, font_family="Consolas", color=pal.text),
+                            ft.Text(f"HTML report   : {rep_name}", size=12, font_family="Consolas", color=pal.text),
+                            ft.Text(f"Output folder : {self.single_out_dir}", size=12, font_family="Consolas", color=pal.dim),
+                            ft.Text(f"Template base : {template.path.name} (FW {template.version})", size=12, color=pal.dim),
+                            ft.Text(f"Encoding      : {enc}", size=12, color=pal.dim),
+                        ],
+                    ),
+                ),
+            ]),
+        )
+
+    def _start_single_convert(self, _e: ft.ControlEvent) -> None:
+        if self.single_info is None or self.single_info.error or self.single_busy:
+            return
+        template = self._selected_template()
+        info = self.single_info
+        out_dir = Path(self.single_out_dir.strip() or str(default_output_dir()))
+
+        self.single_busy = True
+        self.single_error = ""
+        self.single_log = ""
+        self.single_output = None
+        self.single_report = None
+        self.single_verification = None
+        self.single_vr_path = None
+        self.single_stats = None
+        self.inspector_tab = "verify"
+        self._render()
+
+        self.diagnostics.log("INFO", f"Starting single {info.fmt.upper()} conversion: {info.path.name} -> FW{template.version}")
+        self.page.run_thread(self._run_single_worker, info, template, out_dir)
+
+    def _run_single_worker(self, info: SourceFileInfo, template: BaseTemplateInfo, out_dir: Path) -> None:
+        buf = io.StringIO()
+        err: Exception | None = None
+        tb_text = ""
+        out_path: Path | None = None
+        rep_path: Path | None = None
+        ver: VerificationResult | None = None
+        stats: UrsConversionStats | None = None
+
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            with redirect_stdout(buf), redirect_stderr(buf):
+                if info.fmt == "urs":
+                    urs_tpl = resolve_urs_template(template.path, app_base_dir())
+                    res = convert_urs(info.path, urs_tpl, template.path, out_dir, write_report=True)
+                    out_path = res.output_path
+                    rep_path = res.report_path
+                    ver = res.verification
+                    stats = res.stats
+                else:
+                    stem = predict_output_stem(info, template)
+                    ver = convert(info.path, template.path, out_dir)
+                    out_path = out_dir / f"{stem}.xml"
+                    rep_path = out_dir / f"{stem}_OR.html"
+                    if not out_path.is_file():
+                        xmls = sorted(out_dir.glob("*.xml"), key=lambda p: p.stat().st_mtime, reverse=True)
+                        out_path = xmls[0] if xmls else None
+                    if not rep_path.is_file() and out_path is not None:
+                        cand = out_path.with_name(f"{out_path.stem}_OR.html")
+                        rep_path = cand if cand.is_file() else None
+        except Exception as exc:
+            err = exc
+            tb_text = traceback.format_exc()
+
+        self.page.run_task(
+            self._on_single_done, info, template, out_path, rep_path, ver, stats, buf.getvalue(), err, tb_text
+        )
+
+    async def _on_single_done(
+        self,
+        info: SourceFileInfo,
+        template: BaseTemplateInfo,
+        out_path: Path | None,
+        rep_path: Path | None,
+        ver: VerificationResult | None,
+        stats: UrsConversionStats | None,
+        log_text: str,
+        err: Exception | None,
+        tb_text: str,
+    ) -> None:
+        self.single_busy = False
+        self.single_log = log_text
+        self.single_output = out_path
+        self.single_report = rep_path
+        self.single_verification = ver
+        self.single_stats = stats
+
+        if err is not None:
+            self.single_error = f"{type(err).__name__}: {err}"
+            self.diagnostics.log("ERROR", f"Single conversion failed ({info.path.name}): {self.single_error}")
+            self._render()
+            self._trigger_error_report(
+                title="Conversion Error",
+                summary=self.single_error,
+                context=f"Single {info.fmt.upper()} conversion of {info.path.name} -> {template.label}",
+                traceback_text=tb_text,
+                conversion_log=log_text,
+                source_file=info.path,
+                target_label=template.label,
+            )
+            return
+
+        if ver is not None and not ver.ok:
+            if out_path is not None:
+                try:
+                    self.single_vr_path = write_verification_report(
+                        ver, out_path, source_path=info.path, template_label=template.label
+                    )
+                except OSError:
+                    pass
+            self.diagnostics.log("WARN", f"Verification mismatches ({len(ver.mismatches)}) on {info.path.name}")
+            self._render()
+            self._trigger_error_report(
+                title="Verification Mismatch",
+                summary=ver.format_short(),
+                context=f"Post-write verification on {info.path.name} -> {template.label}",
+                conversion_log=log_text,
+                verification_details=ver.format_mismatch_details(),
+                source_file=info.path,
+                target_label=template.label,
+            )
+            return
+
+        self.diagnostics.log(
+            "INFO",
+            f"Single conversion succeeded: {out_path.name if out_path else '?'} ({ver.registers_checked if ver else 0} regs verified)",
+        )
+        self._render()
+
+    # ── VIEW 2: BATCH QUEUE (Strictly Isolated) ──────────────────────────────
+
+    def _build_batch_view(self) -> ft.Control:
+        pal = self._pal
+        template = self._selected_template()
+
+        async def add_batch_files(_e: ft.ControlEvent) -> None:
+            files = await self.file_picker.pick_files(
+                dialog_title="Add G30 files to Batch Queue (.urs and/or .xml)",
+                file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=["urs", "xml"],
+                allow_multiple=True,
+            )
+            if not files:
+                return
+            existing = {item.info.path.resolve() for item in self.batch_items}
+            added = 0
+            for f in files:
+                if not f.path:
+                    continue
+                p = Path(f.path).resolve()
+                if p in existing:
+                    continue
+                info = inspect_g30_file(p, target_fw=template.version)
+                item = BatchItem(
+                    info=info,
+                    status="error" if info.error else "queued",
+                    status_detail=info.error or ("Ready" if info.csv_status != "fallback" else "CSV 740 fallback"),
+                )
+                self.batch_items.append(item)
+                existing.add(p)
+                added += 1
+            if added:
+                self.diagnostics.log("INFO", f"Added {added} file(s) to Batch Queue")
+            self._render()
+
+        async def browse_batch_out(_e: ft.ControlEvent) -> None:
+            directory = await self.file_picker.get_directory_path(
+                dialog_title="Select batch output folder",
+                initial_directory=self.batch_out_dir or None,
+            )
+            if directory:
+                self.batch_out_dir = directory
+                self._render()
+
+        valid_queued = [
+            it for it in self.batch_items
+            if not it.info.error and not (it.info.fmt == "urs" and not template.has_urs_pair)
+        ]
+
+        rows_ui: list[ft.Control] = []
+        if not self.batch_items:
+            rows_ui.append(
+                ft.Container(
+                    padding=36,
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Column(
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        spacing=8,
+                        controls=_controls([
+                            ft.Icon(ft.Icons.LAYERS_OUTLINED, size=36, color=pal.dim),
+                            ft.Text("No files in queue", size=14, weight=ft.FontWeight.W_600),
+                            ft.Text(
+                                "Click 'Add Files…' to queue multiple G30 .urs or .xml files. Each file converts independently with its own _OR.html report.",
+                                size=12,
+                                color=pal.dim,
+                                text_align=ft.TextAlign.CENTER,
+                            ),
+                        ]),
+                    ),
+                )
+            )
+        else:
+            # Table header
+            rows_ui.append(
+                ft.Container(
+                    bgcolor=pal.sidebar,
+                    padding=ft.Padding.symmetric(horizontal=14, vertical=8),
+                    border=ft.Border(bottom=ft.BorderSide(1, pal.border)),
+                    content=ft.Row(
+                        controls=[
+                            ft.Text("G30 Source File", size=11, weight=ft.FontWeight.W_700, color=pal.dim, expand=4),
+                            ft.Text("Format / FW", size=11, weight=ft.FontWeight.W_700, color=pal.dim, width=105),
+                            ft.Text("Order Code", size=11, weight=ft.FontWeight.W_700, color=pal.dim, expand=3),
+                            ft.Text("Status", size=11, weight=ft.FontWeight.W_700, color=pal.dim, width=180),
+                            ft.Text("Actions", size=11, weight=ft.FontWeight.W_700, color=pal.dim, width=84),
+                        ]
+                    ),
+                )
+            )
+            for idx, item in enumerate(self.batch_items):
+                if item.status == "ok":
+                    st_ctrl: ft.Control = self._pill(f"✓ {item.status_detail}", pal.ok, pal.ok_bg)
+                elif item.status == "running":
+                    st_ctrl = self._pill("Converting…", pal.accent, pal.chip_bg)
+                elif item.status == "mismatch":
+                    st_ctrl = self._pill(f"⚠ {item.status_detail}", pal.warn, pal.warn_bg)
+                elif item.status == "error":
+                    st_ctrl = self._pill(f"✗ {item.status_detail[:28]}", pal.error, pal.error_bg)
+                else:
+                    st_ctrl = ft.Text(item.status_detail or "Queued", size=11, color=pal.dim)
+
+                row_actions: list[ft.Control] = []
+                if item.report_path and item.report_path.is_file():
+                    rp = item.report_path
+                    row_actions.append(
+                        ft.IconButton(
+                            icon=ft.Icons.ASSESSMENT_OUTLINED,
+                            icon_size=17,
+                            tooltip=f"Open {rp.name}",
+                            on_click=lambda _e, p=rp: webbrowser.open(p.as_uri()),
+                        )
+                    )
+                if not self.batch_busy:
+                    row_actions.append(
+                        ft.IconButton(
+                            icon=ft.Icons.CLOSE,
+                            icon_size=16,
+                            tooltip="Remove from queue",
+                            on_click=lambda _e, i=idx: self._remove_batch_item(i),
+                        )
+                    )
+
+                rows_ui.append(
+                    ft.Container(
+                        padding=ft.Padding.symmetric(horizontal=14, vertical=8),
+                        border=ft.Border(bottom=ft.BorderSide(1, pal.border)),
+                        content=ft.Row(
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=_controls([
+                                ft.Text(item.info.path.name, size=12, weight=ft.FontWeight.W_600, expand=4, overflow=ft.TextOverflow.ELLIPSIS),
+                                ft.Text(
+                                    f"{item.info.fmt.upper() or '?'} · {item.info.g30_fw or '?'}",
+                                    size=11,
+                                    font_family="Consolas",
+                                    color=pal.dim,
+                                    width=105,
+                                ),
+                                ft.Text(
+                                    item.info.order_code or "—",
+                                    size=11,
+                                    font_family="Consolas",
+                                    color=pal.dim,
+                                    expand=3,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                                ft.Container(width=180, content=st_ctrl),
+                                ft.Row(width=84, spacing=0, controls=row_actions),
+                            ]),
+                        ),
+                    )
+                )
+
+        return ft.Container(
+            padding=ft.Padding.symmetric(horizontal=24, vertical=20),
+            content=ft.Column(
+                expand=True,
+                spacing=14,
+                controls=_controls([
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.END,
+                        controls=_controls([
+                            ft.Column(
+                                spacing=2,
+                                expand=True,
+                                controls=[
+                                    ft.Text("Batch Conversion Queue", size=20, weight=ft.FontWeight.W_700, color=pal.navy),
+                                    ft.Text(
+                                        "Drop multiple G30 files and convert all to a single target G60 firmware.",
+                                        size=12,
+                                        color=pal.dim,
+                                    ),
+                                ],
+                            ),
+                            ft.Row(
+                                spacing=8,
+                                controls=_controls([
+                                    self._firmware_dropdown(disabled=self.batch_busy),
+                                    ft.OutlinedButton(
+                                        content="Add Files…",
+                                        icon=ft.Icons.ADD,
+                                        disabled=self.batch_busy,
+                                        on_click=_click(add_batch_files),
+                                    ),
+                                    ft.OutlinedButton(
+                                        content="Clear",
+                                        disabled=self.batch_busy or not self.batch_items,
+                                        on_click=lambda _e: self._clear_batch(),
+                                    ),
+                                    ft.FilledButton(
+                                        content=(
+                                            self.batch_progress_text
+                                            if self.batch_busy
+                                            else f"Convert All ({len(valid_queued)})"
+                                        ),
+                                        icon=ft.Icons.PLAY_ARROW if not self.batch_busy else None,
+                                        disabled=self.batch_busy or not valid_queued,
+                                        on_click=_click(self._start_batch_convert),
+                                    ),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                    # Dedicated Destination Folder Picker
+                    self._card(
+                        ft.Row(
+                            spacing=10,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=_controls([
+                                ft.Text("Output Folder:", size=12, weight=ft.FontWeight.W_600, color=pal.dim),
+                                ft.Container(
+                                    expand=True,
+                                    bgcolor=pal.background,
+                                    border=ft.Border.all(1, pal.border),
+                                    border_radius=6,
+                                    padding=ft.Padding.symmetric(horizontal=10, vertical=7),
+                                    content=ft.Text(
+                                        self.batch_out_dir,
+                                        size=12,
+                                        font_family="Consolas",
+                                        color=pal.text,
+                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                    ),
+                                ),
+                                ft.OutlinedButton(
+                                    content="Browse…",
+                                    disabled=self.batch_busy,
+                                    on_click=_click(browse_batch_out),
+                                ),
+                                ft.OutlinedButton(
+                                    content="Open Folder",
+                                    icon=ft.Icons.FOLDER_OPEN,
+                                    on_click=lambda _e: reveal_in_explorer(Path(self.batch_out_dir)),
+                                ),
+                            ]),
+                        ),
+                        padding=12,
+                    ),
+                    # Queue Table
+                    ft.Container(
+                        expand=True,
+                        bgcolor=pal.card,
+                        border=ft.Border.all(1, pal.border),
+                        border_radius=10,
+                        content=ft.Column(
+                            expand=True,
+                            spacing=0,
+                            scroll=ft.ScrollMode.AUTO,
+                            controls=rows_ui,
+                        ),
+                    ),
+                ]),
+            ),
+        )
+
+    def _remove_batch_item(self, idx: int) -> None:
+        if 0 <= idx < len(self.batch_items) and not self.batch_busy:
+            self.batch_items.pop(idx)
+            self._render()
+
+    def _clear_batch(self) -> None:
+        if not self.batch_busy:
+            self.batch_items.clear()
+            self._render()
+
+    def _start_batch_convert(self, _e: ft.ControlEvent) -> None:
+        if self.batch_busy or not self.batch_items:
+            return
+        template = self._selected_template()
+        out_dir = Path(self.batch_out_dir.strip() or str(default_output_dir()))
+
+        self.batch_busy = True
+        self.batch_progress_text = f"0 / {len(self.batch_items)}"
+        for it in self.batch_items:
+            if not it.info.error:
+                it.status = "queued"
+                it.status_detail = "Waiting…"
+                it.output_path = None
+                it.report_path = None
+                it.verification = None
+                it.log_text = ""
+                it.traceback_text = ""
+        self._render()
+
+        self.diagnostics.log(
+            "INFO",
+            f"Starting isolated batch conversion of {len(self.batch_items)} file(s) -> FW{template.version} into {out_dir}",
+        )
+        self.page.run_thread(self._run_batch_worker, list(self.batch_items), template, out_dir)
+
+    def _reserve_unique_stem(self, base_stem: str, ext: str, out_dir: Path, reserved: set[str]) -> str:
+        """Guarantee every batch conversion gets a distinct non-colliding output + report stem."""
+        cand = base_stem
+        n = 2
+        while (
+            cand.lower() in reserved
+            or (out_dir / f"{cand}.{ext}").exists()
+            or (out_dir / f"{cand}_OR.html").exists()
+        ):
+            cand = f"{base_stem} ({n})"
+            n += 1
+        reserved.add(cand.lower())
+        return cand
+
+    def _run_batch_worker(self, items: list[BatchItem], template: BaseTemplateInfo, out_dir: Path) -> None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        reserved_stems: set[str] = set()
+        urs_tpl: Path | None = None
+        if template.has_urs_pair:
+            urs_tpl = resolve_urs_template(template.path, app_base_dir())
+
+        failed_items: list[BatchItem] = []
+
+        for idx, item in enumerate(items, start=1):
+            if item.info.error:
+                failed_items.append(item)
+                continue
+            if item.info.fmt == "urs" and urs_tpl is None:
+                item.status = "error"
+                item.status_detail = f"No .urs base for FW {template.version}"
+                failed_items.append(item)
+                continue
+
+            item.status = "running"
+            item.status_detail = "Converting…"
+            self.batch_progress_text = f"Converting {idx} / {len(items)}…"
+            self.page.run_task(self._refresh_ui_async)
+
+            buf = io.StringIO()
+            base_stem = predict_output_stem(item.info, template)
+            unique_stem = self._reserve_unique_stem(base_stem, item.info.fmt, out_dir, reserved_stems)
+
+            try:
+                with redirect_stdout(buf), redirect_stderr(buf):
+                    if item.info.fmt == "urs" and urs_tpl is not None:
+                        res = convert_urs(
+                            item.info.path,
+                            urs_tpl,
+                            template.path,
+                            out_dir,
+                            write_report=True,
+                            output_stem_override=unique_stem,
+                        )
+                        item.output_path = res.output_path
+                        item.report_path = res.report_path
+                        item.verification = res.verification
+                    else:
+                        ver = convert(
+                            item.info.path,
+                            template.path,
+                            out_dir,
+                            output_stem_override=unique_stem,
+                        )
+                        item.output_path = out_dir / f"{unique_stem}.xml"
+                        item.report_path = out_dir / f"{unique_stem}_OR.html"
+                        item.verification = ver
+
+                item.log_text = buf.getvalue()
+                if item.verification and item.verification.ok:
+                    item.status = "ok"
+                    item.status_detail = f"Verified ({item.verification.registers_checked:,})"
+                else:
+                    item.status = "mismatch"
+                    mm_n = len(item.verification.mismatches) if item.verification else 0
+                    item.status_detail = f"{mm_n} mismatch(es)"
+                    if item.verification and item.output_path:
+                        try:
+                            write_verification_report(
+                                item.verification,
+                                item.output_path,
+                                source_path=item.info.path,
+                                template_label=template.label,
+                            )
+                        except OSError:
+                            pass
+                    failed_items.append(item)
+            except Exception as exc:
+                item.log_text = buf.getvalue()
+                item.traceback_text = traceback.format_exc()
+                item.status = "error"
+                item.status_detail = f"{type(exc).__name__}: {exc}"
+                failed_items.append(item)
+
+        self.page.run_task(self._on_batch_done, len(items), failed_items, template)
+
+    async def _refresh_ui_async(self) -> None:
+        self._render()
+
+    async def _on_batch_done(self, total: int, failed_items: list[BatchItem], template: BaseTemplateInfo) -> None:
+        self.batch_busy = False
+        self.batch_progress_text = ""
+        ok_count = total - len(failed_items)
+        self.diagnostics.log("INFO", f"Batch finished: {ok_count}/{total} succeeded, {len(failed_items)} issue(s)")
+        self._render()
+
+        if failed_items:
+            combined_logs = "\n\n".join(
+                f"=== {it.info.path.name} ({it.status}: {it.status_detail}) ===\n{it.log_text}\n{it.traceback_text}"
+                for it in failed_items
+            )
+            combined_ver = "\n\n".join(
+                f"=== {it.info.path.name} ===\n{it.verification.format_mismatch_details()}"
+                for it in failed_items
+                if it.verification and not it.verification.ok
+            )
+            self._trigger_error_report(
+                title=f"Batch Conversion Issues ({len(failed_items)} of {total})",
+                summary=f"{len(failed_items)} file(s) had errors or verification mismatches in Batch Queue.",
+                context=f"Batch conversion to {template.label}",
+                conversion_log=combined_logs,
+                verification_details=combined_ver,
+                source_file=failed_items[0].info.path if len(failed_items) == 1 else None,
+                target_label=template.label,
+            )
+        else:
+            self._show_snackbar(f"Batch complete: all {total} files converted & verified with HTML reports.")
+
+    # ── VIEW 3: BASE TEMPLATES ───────────────────────────────────────────────
+
+    def _build_templates_view(self) -> ft.Control:
+        pal = self._pal
+        fw_root = firmware_dir()
+        cards: list[ft.Control] = []
+        for idx, t in enumerate(self.templates):
+            g60_csv, _exp, exact = resolve_analogoperand_csv_detailed(fw_root / "g60", preferred_fw=t.version)
+            is_default = t.path.name == "G60 Base.xml"
+            is_latest = idx == len(self.templates) - 1
+            badge = (
+                self._pill("Default", pal.accent, pal.chip_bg)
+                if is_default
+                else self._pill("Latest", pal.ok, pal.ok_bg)
+                if is_latest
+                else self._pill("Supported", pal.dim, pal.sidebar)
+            )
+            cards.append(
+                self._card(
+                    ft.Column(
+                        spacing=8,
+                        controls=_controls([
+                            ft.Row(
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                controls=[
+                                    ft.Text(f"G60 Firmware {t.version}", size=15, weight=ft.FontWeight.W_700),
+                                    badge,
+                                ],
+                            ),
+                            ft.Text(t.order_code or "(unknown)", size=11, font_family="Consolas", color=pal.dim),
+                            ft.Row(
+                                spacing=8,
+                                wrap=True,
+                                controls=[
+                                    self._pill(
+                                        f"✓ XML: {t.path.name}",
+                                        pal.ok,
+                                        pal.ok_bg,
+                                    ),
+                                    self._pill(
+                                        f"✓ URS: {t.urs_path.name}" if t.urs_path else "No paired .urs",
+                                        pal.ok if t.has_urs_pair else pal.warn,
+                                        pal.ok_bg if t.has_urs_pair else pal.warn_bg,
+                                    ),
+                                    self._pill(
+                                        f"✓ CSV: {g60_csv.name}" if (g60_csv and exact) else "CSV fallback",
+                                        pal.ok if (g60_csv and exact) else pal.warn,
+                                        pal.ok_bg if (g60_csv and exact) else pal.warn_bg,
+                                    ),
+                                ],
+                            ),
+                        ]),
+                    ),
+                    padding=16,
+                )
+            )
+
+        return ft.Container(
+            padding=ft.Padding.symmetric(horizontal=24, vertical=20),
+            content=ft.Column(
+                expand=True,
+                spacing=14,
+                scroll=ft.ScrollMode.AUTO,
+                controls=_controls([
+                    ft.Column(
+                        spacing=2,
+                        controls=[
+                            ft.Text("Bundled G60 Base Templates", size=20, weight=ft.FontWeight.W_700, color=pal.navy),
+                            ft.Text(
+                                "Blank G60 firmware templates and paired AnalogoperandTo61850 CSV maps packed inside this converter.",
+                                size=12,
+                                color=pal.dim,
                             ),
                         ],
                     ),
-                    ft.Row(wrap=True, spacing=10, controls=_controls(report_buttons)),
-                ],
+                    ft.Column(spacing=10, controls=cards),
+                ]),
             ),
-            padding=14,
         )
 
-    def _converted_output_path(self) -> Path | None:
-        if self._last_urs and self._last_urs.is_file():
-            return self._last_urs
-        if self._last_xml and self._last_xml.is_file():
-            return self._last_xml
-        return None
+    # ── TABBED ABOUT DIALOG (About | What's New | Firmware Changes) ──────────
 
-    def _verification_template_label(self) -> str:
-        try:
-            return self._selected_template().label
-        except ValueError:
-            return ""
+    def _open_about_dialog(self, _e: ft.ControlEvent | None = None) -> None:
+        self._refresh_about_dialog()
+        self.page.show_dialog(self.about_dialog)
 
-    def _show_snackbar(self, message: str) -> None:
-        self.page.show_dialog(ft.SnackBar(content=ft.Text(message)))
+    def _close_about_dialog(self, _e: ft.ControlEvent | None = None) -> None:
+        self.page.pop_dialog()
 
-    def _save_verification_report(self, _event: ft.ControlEvent) -> None:
-        verification = self._verification
-        output_path = self._converted_output_path()
-        if verification is None or output_path is None:
-            self._show_snackbar("Nothing to save — run a conversion first.")
-            return
-        if verification.ok:
-            self._show_snackbar("Verification passed — no mismatch report needed.")
-            return
-        try:
-            source_path = Path(self.g30_path) if self.g30_path.strip() else None
-            self._verification_report_path = write_verification_report(
-                verification,
-                output_path,
-                source_path=source_path,
-                template_label=self._verification_template_label(),
-            )
-        except OSError as exc:
-            self._show_snackbar(f"Could not save report: {exc}")
-            return
-        self._show_snackbar(f"Saved {self._verification_report_path.name}")
-        self._render()
+    def _set_about_tab(self, tab: str) -> None:
+        self.about_tab = tab
+        self._refresh_about_dialog()
+        self.page.update()
 
-    def _open_verification_report(self, _event: ft.ControlEvent | None = None) -> None:
-        path = self._verification_report_path
-        if path and path.is_file():
-            os.startfile(path)
+    def _set_fw_notes_side(self, side: str) -> None:
+        self.fw_notes_side = side
+        self._refresh_about_dialog()
+        self.page.update()
 
-    def _log_expansion(self) -> ft.ExpansionTile:
-        return ft.ExpansionTile(
-            title=ft.Text("Show conversion log", size=13, color=self._pal.dim),
-            controls=[
-                ft.Container(
-                    bgcolor=self._pal.log_bg,
-                    border_radius=6,
-                    padding=12,
-                    content=ft.Text(
-                        self.log_text or "(no log output)",
-                        font_family="Consolas",
-                        size=11,
-                        color=self._pal.text,
-                        selectable=True,
-                    ),
+    def _refresh_about_dialog(self) -> None:
+        pal = self._pal
+
+        def tab_chip(key: str, label: str) -> ft.Control:
+            active = self.about_tab == key
+            return ft.Container(
+                bgcolor=pal.accent if active else pal.sidebar,
+                border=ft.Border.all(1, pal.accent if active else pal.border),
+                border_radius=6,
+                padding=ft.Padding.symmetric(horizontal=14, vertical=7),
+                on_click=lambda _e, k=key: self._set_about_tab(k),
+                content=ft.Text(
+                    label,
+                    size=12,
+                    weight=ft.FontWeight.W_600,
+                    color=pal.on_accent if active else pal.text,
                 ),
+            )
+
+        if self.about_tab == "about":
+            body: ft.Control = ft.Column(
+                spacing=12,
+                scroll=ft.ScrollMode.AUTO,
+                controls=_controls([
+                    self._card(
+                        ft.Column(
+                            spacing=6,
+                            controls=[
+                                ft.Text(
+                                    f"G30 → G60 Relay Settings Converter ({self.version_info.display})",
+                                    size=15,
+                                    weight=ft.FontWeight.W_700,
+                                ),
+                                ft.Text(
+                                    "Converts GE Multilin UR Series G30 relay settings (.urs and .xml) onto G60 firmware templates (8.4x–8.8x) with full HTML conversion reports and post-write register verification.",
+                                    size=12,
+                                    color=pal.dim,
+                                ),
+                            ],
+                        ),
+                        padding=14,
+                    ),
+                    self._card(
+                        ft.Column(
+                            spacing=6,
+                            controls=[
+                                ft.Text("Maintainer & Support", size=13, weight=ft.FontWeight.W_600),
+                                ft.Text("Built by Jacob Hallmark, Product Support", size=12, color=pal.text),
+                                ft.Text(f"Support Email: {SUPPORT_EMAIL}", size=12, color=pal.accent, selectable=True),
+                                ft.Text(
+                                    "GitHub: github.com/Jakehallmark/GE-Multilin-UR-G30-G60-Conversion",
+                                    size=12,
+                                    color=pal.accent,
+                                    selectable=True,
+                                ),
+                            ],
+                        ),
+                        padding=14,
+                    ),
+                ]),
+            )
+        elif self.about_tab == "changelog":
+            entries: list[ft.Control] = []
+            for entry in CONVERTER_CHANGELOG:
+                hdr_controls: list[ft.Control] = [
+                    ft.Text(f"v{entry.version}", size=14, weight=ft.FontWeight.W_700, color=pal.navy),
+                    ft.Text(entry.date, size=11, color=pal.dim),
+                ]
+                if entry.tag:
+                    hdr_controls.append(
+                        self._pill(
+                            entry.tag,
+                            pal.ok if entry.tag == "Latest" else pal.accent,
+                            pal.ok_bg if entry.tag == "Latest" else pal.chip_bg,
+                        )
+                    )
+                entries.append(
+                    self._card(
+                        ft.Column(
+                            spacing=6,
+                            controls=_controls([
+                                ft.Row(spacing=8, controls=hdr_controls),
+                                *[
+                                    ft.Text(f"• {bullet}", size=12, color=pal.text)
+                                    for bullet in entry.highlights
+                                ],
+                            ]),
+                        ),
+                        padding=12,
+                    )
+                )
+            body = ft.Column(spacing=10, scroll=ft.ScrollMode.AUTO, controls=entries)
+        else:
+            # Firmware Changes tab with G60 / G30 sub-toggle
+            def sub_btn(side: str, label: str) -> ft.Control:
+                active = self.fw_notes_side == side
+                return ft.Container(
+                    bgcolor=pal.selected_bg if active else pal.background,
+                    border=ft.Border.all(1, pal.accent if active else pal.border),
+                    border_radius=6,
+                    padding=ft.Padding.symmetric(horizontal=12, vertical=6),
+                    on_click=lambda _e, s=side: self._set_fw_notes_side(s),
+                    content=ft.Text(
+                        label,
+                        size=12,
+                        weight=ft.FontWeight.W_600 if active else ft.FontWeight.W_500,
+                        color=pal.accent if active else pal.dim,
+                    ),
+                )
+
+            notes = G60_FIRMWARE_NOTES if self.fw_notes_side == "g60" else G30_FIRMWARE_NOTES
+            note_cards: list[ft.Control] = []
+            for n in notes:
+                badge_fg = pal.ok if n.badge in ("Latest", "URS Recommended") else pal.warn if n.badge == "Legacy" else pal.accent
+                badge_bg = pal.ok_bg if n.badge in ("Latest", "URS Recommended") else pal.warn_bg if n.badge == "Legacy" else pal.chip_bg
+                note_cards.append(
+                    self._card(
+                        ft.Column(
+                            spacing=5,
+                            controls=_controls([
+                                ft.Row(
+                                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                    controls=[
+                                        ft.Row(
+                                            spacing=8,
+                                            controls=[
+                                                ft.Text(n.line, size=14, weight=ft.FontWeight.W_700),
+                                                ft.Text(n.code, size=11, font_family="Consolas", color=pal.dim),
+                                            ],
+                                        ),
+                                        self._pill(n.badge, badge_fg, badge_bg),
+                                    ],
+                                ),
+                                ft.Text(n.summary, size=12, weight=ft.FontWeight.W_500, color=pal.text),
+                                *[
+                                    ft.Text(f"• {d}", size=12, color=pal.dim)
+                                    for d in n.details
+                                ],
+                            ]),
+                        ),
+                        padding=12,
+                    )
+                )
+
+            body = ft.Column(
+                spacing=10,
+                expand=True,
+                controls=_controls([
+                    ft.Row(
+                        spacing=8,
+                        controls=_controls([
+                            sub_btn("g60", "G60 Target Firmware (8.4x – 8.8x)"),
+                            sub_btn("g30", "G30 Source Firmware (5.7x – 8.4x)"),
+                        ]),
+                    ),
+                    ft.Column(expand=True, spacing=8, scroll=ft.ScrollMode.AUTO, controls=note_cards),
+                ]),
+            )
+
+        self.about_dialog.title = ft.Row(
+            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            controls=[
+                ft.Text("About G30 → G60 Converter", size=17, weight=ft.FontWeight.W_700),
+                ft.Text(f"v{self.version_info.version}", size=12, color=pal.dim),
             ],
         )
+        self.about_dialog.content = ft.Container(
+            width=680,
+            height=460,
+            content=ft.Column(
+                spacing=12,
+                controls=_controls([
+                    ft.Row(
+                        spacing=8,
+                        controls=_controls([
+                            tab_chip("about", "About"),
+                            tab_chip("changelog", "What's New (Converter)"),
+                            tab_chip("firmware", "G30 & G60 Firmware Changes"),
+                        ]),
+                    ),
+                    ft.Divider(height=1, color=pal.border),
+                    ft.Container(expand=True, content=body),
+                ]),
+            ),
+        )
+        self.about_dialog.actions = _controls([
+            ft.TextButton(content="Close", on_click=_click(self._close_about_dialog)),
+        ])
+        self.about_dialog.actions_alignment = ft.MainAxisAlignment.END
 
-    async def _back_from_failure(self, _event: ft.ControlEvent) -> None:
-        if not self.busy:
-            self.step = OUTPUT_STEP
-            self.error_text = ""
-            self._render()
+    # ── DIAGNOSTIC ERROR ZIP & EMAIL POPUP ───────────────────────────────────
 
-    def _start_convert(self) -> None:
-        g30 = Path(self.g30_path)
-        out_dir = Path(self.output_dir.strip() or str(default_output_dir()))
-        self.busy = True
-        self.error_text = ""
-        self.log_text = ""
-        self._last_xml = None
-        self._last_html = None
-        self._last_urs = None
-        self._verification = None
-        self._verification_report_path = None
-        self._render()
+    def _trigger_error_report(
+        self,
+        *,
+        title: str,
+        summary: str,
+        context: str = "",
+        traceback_text: str = "",
+        conversion_log: str = "",
+        verification_details: str = "",
+        source_file: Path | None = None,
+        target_label: str = "",
+    ) -> None:
+        self._include_source_in_zip = False
+        self._pending_bundle_kwargs = {
+            "title": title,
+            "summary": summary,
+            "context": context,
+            "traceback_text": traceback_text,
+            "conversion_log": conversion_log,
+            "verification_details": verification_details,
+            "source_file": source_file,
+            "target_label": target_label,
+        }
+        self._pending_bundle = self.diagnostics.create_error_zip(
+            **self._pending_bundle_kwargs,
+            include_source_file=False,
+        )
+        self._open_error_dialog()
 
-        if self.format_mode == "urs":
-            template = self._selected_template()
-            self.page.run_thread(self._run_urs_convert, g30, template, out_dir)
-        else:
-            template = self._selected_template()
-            self.page.run_thread(self._run_xml_convert, g30, template.path, out_dir)
-
-    def _run_xml_convert(self, g30: Path, template: Path, out_dir: Path) -> None:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        buffer = io.StringIO()
-        old_stdout = sys.stdout
-        sys.stdout = buffer
-        error: Exception | None = None
-        verification: VerificationResult | None = None
-        try:
-            verification = convert(g30, template, out_dir)
-        except Exception as exc:
-            error = exc
-        finally:
-            sys.stdout = old_stdout
-        self.page.run_task(self._xml_convert_done, out_dir, buffer.getvalue(), error, verification)
-
-    def _run_urs_convert(self, g30: Path, template: BaseTemplateInfo, out_dir: Path) -> None:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        buffer = io.StringIO()
-        old_stdout = sys.stdout
-        sys.stdout = buffer
-        error: Exception | None = None
-        output_path: Path | None = None
-        verification: VerificationResult | None = None
-        try:
-            urs_template = resolve_urs_template(template.path, app_base_dir())
-            result = convert_urs(g30, urs_template, template.path, out_dir)
-            output_path = result.output_path
-            verification = result.verification
-        except Exception as exc:
-            error = exc
-        finally:
-            sys.stdout = old_stdout
-        self.page.run_task(
-            self._urs_convert_done,
-            out_dir,
-            buffer.getvalue(),
-            error,
-            output_path,
-            verification,
+    def _manual_export_diagnostics(self, _e: ft.ControlEvent | None = None) -> None:
+        self._trigger_error_report(
+            title="Manual Diagnostic Report",
+            summary="User-requested diagnostic log bundle",
+            context=f"Active view: {self.nav_mode}",
+            conversion_log=self.single_log,
+            verification_details=(
+                self.single_verification.format_mismatch_details()
+                if self.single_verification and not self.single_verification.ok
+                else ""
+            ),
+            source_file=self.single_info.path if self.single_info else None,
+            target_label=self._selected_template().label if self.templates else "",
         )
 
-    async def _xml_convert_done(
-        self,
-        out_dir: Path,
-        log_text: str,
-        error: Exception | None,
-        verification: VerificationResult | None,
-    ) -> None:
-        self.busy = False
-        self.log_text = log_text
-        if error:
-            self.error_text = str(error)
-            self._render()
+    def _reopen_last_error_dialog(self, _e: ft.ControlEvent | None = None) -> None:
+        if self._pending_bundle is None:
+            self._manual_export_diagnostics()
             return
+        self._open_error_dialog()
 
-        xml_files = sorted(out_dir.glob("*.xml"), key=lambda p: p.stat().st_mtime, reverse=True)
-        html_files = sorted(out_dir.glob("*_OR.html"), key=lambda p: p.stat().st_mtime, reverse=True)
-        self._last_xml = xml_files[0] if xml_files else None
-        self._last_html = html_files[0] if html_files else None
-        self._verification = verification
-        self._render()
+    async def _open_error_dialog_async(self) -> None:
+        self._open_error_dialog()
 
-    async def _urs_convert_done(
-        self,
-        out_dir: Path,
-        log_text: str,
-        error: Exception | None,
-        output_path: Path | None,
-        verification: VerificationResult | None,
-    ) -> None:
-        self.busy = False
-        self.log_text = log_text
-        if error:
-            self.error_text = str(error)
-            self._render()
+    def _open_error_dialog(self) -> None:
+        bundle = self._pending_bundle
+        if bundle is None:
             return
+        pal = self._pal
+        has_source = bool(self._pending_bundle_kwargs.get("source_file"))
 
-        self._last_urs = output_path
-        if self._last_urs is None or not self._last_urs.is_file():
-            urs_files = sorted(out_dir.glob("*.urs"), key=lambda p: p.stat().st_mtime, reverse=True)
-            self._last_urs = urs_files[0] if urs_files else None
-        self._verification = verification
-        self._render()
+        def on_toggle_source(e: ft.ControlEvent) -> None:
+            self._include_source_in_zip = bool(e.control.value)
+            if self._pending_bundle_kwargs:
+                self._pending_bundle = self.diagnostics.create_error_zip(
+                    **self._pending_bundle_kwargs,
+                    include_source_file=self._include_source_in_zip,
+                )
+                self._open_error_dialog()
 
-    def _open_output(self) -> None:
-        path = Path(self.output_dir.strip() or str(default_output_dir()))
-        path.mkdir(parents=True, exist_ok=True)
-        os.startfile(path)
+        def on_email(_e: ft.ControlEvent) -> None:
+            if self._pending_bundle is not None:
+                open_email_with_bundle(
+                    self._pending_bundle,
+                    app_version=self.version_info.display,
+                    recipient=SUPPORT_EMAIL,
+                )
+            self.page.pop_dialog()
 
-    def _open_result(self) -> None:
-        if self._last_urs and self._last_urs.is_file():
-            os.startfile(self._last_urs)
-        elif self._last_xml and self._last_xml.is_file():
-            os.startfile(self._last_xml)
+        def on_open_zip(_e: ft.ControlEvent) -> None:
+            if self._pending_bundle is not None:
+                reveal_in_explorer(self._pending_bundle.zip_path)
 
-    def _open_report(self) -> None:
-        if self._last_html and self._last_html.is_file():
-            webbrowser.open(self._last_html.as_uri())
+        content_controls: list[ft.Control] = [
+            ft.Text(bundle.summary, size=13, weight=ft.FontWeight.W_600, color=pal.text),
+            ft.Text(
+                "Error logs, conversion output, and environment details have been packaged into a diagnostic ZIP file:",
+                size=12,
+                color=pal.dim,
+            ),
+            ft.Container(
+                bgcolor=pal.log_bg,
+                border=ft.Border.all(1, pal.border),
+                border_radius=6,
+                padding=10,
+                content=ft.Text(
+                    str(bundle.zip_path),
+                    size=11,
+                    font_family="Consolas",
+                    color=pal.text,
+                    selectable=True,
+                ),
+            ),
+            ft.Text(
+                f"Click 'Email Error Report' to open a pre-filled email to {SUPPORT_EMAIL} and highlight the ZIP file in Explorer so you can attach it.",
+                size=12,
+                color=pal.dim,
+            ),
+        ]
+        if has_source:
+            content_controls.append(
+                ft.Checkbox(
+                    label="Include source G30 relay file in ZIP (optional)",
+                    value=self._include_source_in_zip,
+                    on_change=_click(on_toggle_source),
+                )
+            )
+
+        self.error_dialog.title = ft.Row(
+            spacing=8,
+            controls=[
+                ft.Icon(ft.Icons.REPORT_PROBLEM_OUTLINED, color=pal.warn),
+                ft.Text(bundle.title, size=16, weight=ft.FontWeight.W_700),
+            ],
+        )
+        self.error_dialog.content = ft.Container(
+            width=540,
+            content=ft.Column(tight=True, spacing=10, controls=content_controls),
+        )
+        self.error_dialog.actions = _controls([
+            ft.TextButton(content="Dismiss", on_click=lambda _e: self.page.pop_dialog()),
+            ft.OutlinedButton(content="Open ZIP Folder", icon=ft.Icons.FOLDER_OPEN, on_click=_click(on_open_zip)),
+            ft.FilledButton(content="Email Error Report", icon=ft.Icons.EMAIL_OUTLINED, on_click=_click(on_email)),
+        ])
+        self.error_dialog.actions_alignment = ft.MainAxisAlignment.END
+        self.page.show_dialog(self.error_dialog)
 
 
 async def main(page: ft.Page) -> None:
-    ConverterWizard(page)
+    ConverterStudio(page)
 
 
 def main_entry() -> None:

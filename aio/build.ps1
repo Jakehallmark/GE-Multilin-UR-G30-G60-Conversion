@@ -1,4 +1,4 @@
-# Build the standalone GUI exe and copy it to release/ for GitHub tagging.
+﻿# Build the standalone GUI exe and copy it to release/ for GitHub tagging.
 # Requires: pip install -r aio/requirements.txt pyinstaller
 #
 #   C:\path\to\repo\aio\build.ps1
@@ -123,7 +123,9 @@ try {
         --hidden-import base_templates `
         --hidden-import aio.base_templates `
         --hidden-import app_version `
-        --hidden-import verify_conversion
+        --hidden-import verify_conversion `
+        --hidden-import diagnostics `
+        --hidden-import release_notes_data
 
     if ($null -ne $prevPythonPath) {
         $env:PYTHONPATH = $prevPythonPath

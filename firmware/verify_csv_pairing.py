@@ -44,6 +44,7 @@ G60_BASE_VERSIONS = {
     "G60 Base [8.5x].xml": "850",
     "G60 Base.xml": "860",
     "G60 Base [8.7x].xml": "870",
+    "G60 Base [8.8x].xml": "880",
 }
 
 
@@ -151,6 +152,7 @@ def _check_join_quality(g30_version: str, g60_version: str) -> list[str]:
         "850": "G60 Base [8.5x].xml",
         "860": "G60 Base.xml",
         "870": "G60 Base [8.7x].xml",
+        "880": "G60 Base [8.8x].xml",
     }.get(g60_version, "G60 Base.xml")
     if not g60_xml.is_file():
         issues.append(f"Missing G60 base for join check: {g60_xml.name}")
@@ -223,7 +225,7 @@ def main() -> int:
             issues.append(f"g30: source AnalogoperandTo61850_{rev}.csv ({note})")
 
     print("\nCross-firmware join checks (typical G30 760 sources):")
-    for g60_version in ("840", "850", "860", "870"):
+    for g60_version in ("840", "850", "860", "870", "880"):
         issues.extend(_check_join_quality("760", g60_version))
 
     print("\n" + "=" * 60)

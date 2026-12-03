@@ -1089,6 +1089,8 @@ def convert(
     g30_path: Path,
     g60_template_path: Path,
     output_dir: Path,
+    *,
+    output_stem_override: Optional[str] = None,
 ) -> VerificationResult:
     print(f"Reading G30      : {g30_path}")
     g30_root = validate_g30_settings_xml(g30_path)
@@ -1104,7 +1106,11 @@ def convert(
     g60_version = g60_root.get("version", "")
     output_device_name_raw = derive_output_device_name(g30_device_name_raw, g60_order_code)
     output_device_name = ur_title_case(output_device_name_raw)
-    output_file_stem = derive_output_file_stem(output_device_name, g60_version)
+    output_file_stem = (
+        output_stem_override.strip()
+        if output_stem_override and output_stem_override.strip()
+        else derive_output_file_stem(output_device_name, g60_version)
+    )
 
     output_xml_path  = output_dir / f"{output_file_stem}.xml"
     output_html_path = output_dir / f"{output_file_stem}_OR.html"
@@ -1707,7 +1713,7 @@ def build_html_report(
       <h3>G60 Template &rarr; Output</h3>
       <table>
         <tr><td>Template file</td><td>{e(g60_template_path.name)}</td></tr>
-        <tr><td>Output XML</td><td>{e(output_xml_path.name)}</td></tr>
+        <tr><td>{"Output URS" if output_xml_path.suffix.lower() == ".urs" else "Output XML"}</td><td>{e(output_xml_path.name)}</td></tr>
         <tr><td>Output report</td><td>{e(output_xml_path.stem)}_OR.html</td></tr>
         <tr><td>Output device name</td><td>{e(output_device_name)}</td></tr>
         <tr><td>Firmware ver.</td><td>{e(g60_info['version'])} <span style="color:#9aa8c0;font-size:11px;">(preserved)</span></td></tr>
