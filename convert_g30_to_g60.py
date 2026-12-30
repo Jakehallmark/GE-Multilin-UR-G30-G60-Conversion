@@ -422,6 +422,324 @@ _DOTTED_IPV4_RE = re.compile(
 )
 _PACKED_IPV4_RE = re.compile(r"^\s*(\d{1,10})\s*$")
 
+_COM1_TO_COM2_LABELS: dict[str, str] = {
+    "UR_DATA_RS485_COM2_BAUD_RATE": "UR_DATA_RS485_COM1_BAUD_RATE",
+    "UR_DATA_RS485_COM2_PARITY": "UR_DATA_RS485_COM1_PARITY",
+    "UR_DATA_COM2_MINIMUM_RESPONSE_TIME": "UR_DATA_COM1_MINIMUM_RESPONSE_TIME",
+}
+_COM1_RELOCATABLE_LABELS: frozenset[str] = frozenset(_COM1_TO_COM2_LABELS.values())
+_DNP_CHANNEL_PORT_LABELS: tuple[str, ...] = (
+    "UR_DATA_DNP_CHANNEL_1_PORT",
+    "UR_DATA_DNP_CHANNEL_2_PORT",
+)
+_COM2_SELECTION_LABEL = "UR_DATA_COM2_SELECTION"
+_COM2_PORT_FUNCTION_LABEL = "UR_DATA_RS485_COM2_PORT_FUNCTION"
+
+
+@dataclass(frozen=True)
+class ComPortRelocationPlan:
+    """Decision record for relocating rear RS485 COM1 settings to COM2."""
+
+    active: bool
+    source_cpu: str
+    is_9e: bool
+    use_com1_for_com2: bool
+    com1_summary: str
+    com2_summary: str
+    reason: str
+    relocated_com1_labels: frozenset[str]
+
+
+def extract_ur_cpu_code(order_code: str) -> str:
+    """Return the second hyphen-delimited segment of a UR order code, uppercased."""
+    parts = (order_code or "").strip().split("-")
+    if len(parts) >= 2:
+        return parts[1].strip().upper()
+    return ""
+
+
+def is_9e_cpu(order_code: str) -> bool:
+    """Return True when the UR order code identifies a 9E CPU (second segment starts with E)."""
+    return extract_ur_cpu_code(order_code).startswith("E")
+
+
+def _normalize_serial_display(raw: str) -> str:
+    """Strip a URS 'N (Display)' prefix so XML and URS serial values compare equally."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    _code, display = parse_coded_urs_display(text)
+    return display.strip()
+
+
+def _format_serial_summary(
+    baud: Optional[str], parity: Optional[str], min_resp: Optional[str]
+) -> str:
+    parts = [p for p in (baud, parity, min_resp) if p]
+    return ", ".join(parts) if parts else "(not present)"
+
+
+def _is_dnp_port_match(
+    raw_val: str, enum_val: str, target_code: str, target_token: str
+) -> bool:
+    code, display = parse_coded_urs_display(raw_val)
+    if (enum_val or "").strip() == target_code:
+        return True
+    if code == target_code:
+        return True
+    return target_token.upper() in display.upper()
+
+
+def plan_com_port_relocation(
+    g30_order_code: str,
+    g30_serial_values: dict[str, str],
+    *,
+    g60_has_com1: bool,
+    g60_has_com2: bool,
+    g30_dnp_ports: Optional[dict[str, tuple[str, str]]] = None,
+) -> ComPortRelocationPlan:
+    """Decide whether G30 RS485 COM1 settings should relocate to G60 RS485 COM2.
+
+    On 9E CPUs (e.g. G30-E00-...), rear RS485 Modbus is wired to COM1 while
+    9U/9V CPUs (G60-V00-...) replace COM1 with Ethernet and expose only COM2.
+    """
+    cpu = extract_ur_cpu_code(g30_order_code)
+    is_9e = is_9e_cpu(g30_order_code)
+    present_com1 = frozenset(
+        lbl for lbl in _COM1_RELOCATABLE_LABELS if lbl in g30_serial_values
+    )
+
+    if not (g60_has_com2 and not g60_has_com1) or not present_com1:
+        return ComPortRelocationPlan(
+            active=False,
+            source_cpu=cpu,
+            is_9e=is_9e,
+            use_com1_for_com2=False,
+            com1_summary="",
+            com2_summary="",
+            reason="",
+            relocated_com1_labels=frozenset(),
+        )
+
+    c1_baud = _normalize_serial_display(g30_serial_values.get("UR_DATA_RS485_COM1_BAUD_RATE", ""))
+    c1_parity = _normalize_serial_display(g30_serial_values.get("UR_DATA_RS485_COM1_PARITY", ""))
+    c1_resp = _normalize_serial_display(g30_serial_values.get("UR_DATA_COM1_MINIMUM_RESPONSE_TIME", ""))
+
+    c2_present = any(lbl in g30_serial_values for lbl in _COM1_TO_COM2_LABELS)
+    c2_baud = _normalize_serial_display(g30_serial_values.get("UR_DATA_RS485_COM2_BAUD_RATE", ""))
+    c2_parity = _normalize_serial_display(g30_serial_values.get("UR_DATA_RS485_COM2_PARITY", ""))
+    c2_resp = _normalize_serial_display(g30_serial_values.get("UR_DATA_COM2_MINIMUM_RESPONSE_TIME", ""))
+
+    com1_summary = _format_serial_summary(c1_baud or None, c1_parity or None, c1_resp or None)
+    com2_summary = (
+        _format_serial_summary(c2_baud or None, c2_parity or None, c2_resp or None)
+        if c2_present
+        else "(not present)"
+    )
+    prefix = f"9E CPU ({cpu})" if is_9e else f"COM1-equipped CPU ({cpu or 'unknown'})"
+
+    if not c2_present:
+        return ComPortRelocationPlan(
+            active=True,
+            source_cpu=cpu,
+            is_9e=is_9e,
+            use_com1_for_com2=True,
+            com1_summary=com1_summary,
+            com2_summary=com2_summary,
+            reason=(
+                f"{prefix}: relocated COM1 ({com1_summary}) -> G60 COM2 "
+                "(G30 has no COM2 settings)"
+            ),
+            relocated_com1_labels=present_com1,
+        )
+
+    c1_triple = (c1_baud, c1_parity, c1_resp)
+    c2_triple = (c2_baud, c2_parity, c2_resp)
+    if c1_triple == c2_triple:
+        return ComPortRelocationPlan(
+            active=True,
+            source_cpu=cpu,
+            is_9e=is_9e,
+            use_com1_for_com2=True,
+            com1_summary=com1_summary,
+            com2_summary=com2_summary,
+            reason=(
+                f"{prefix}: relocated COM1 -> G60 COM2 "
+                f"(COM1 and COM2 match: {com1_summary})"
+            ),
+            relocated_com1_labels=present_com1,
+        )
+
+    dnp_ports = g30_dnp_ports or {}
+    dnp_uses_com1 = any(
+        _is_dnp_port_match(raw_val, enum_val, "1", "COM1")
+        for raw_val, enum_val in dnp_ports.values()
+    )
+    dnp_uses_com2 = any(
+        _is_dnp_port_match(raw_val, enum_val, "2", "COM2")
+        for raw_val, enum_val in dnp_ports.values()
+    )
+
+    c1_resp_num = parse_number_value(c1_resp or "0")
+    c2_resp_num = parse_number_value(c2_resp or "0")
+    # Real 9E sites commonly use 19200, None, 0 ms on COM1, so only treat
+    # 115200, None, 0 ms as an untouched factory-default COM1.
+    c1_is_factory_default = (
+        c1_baud == "115200" and c1_parity.lower() == "none" and c1_resp_num == 0.0
+    )
+    c2_is_non_default = not (
+        c2_baud in ("115200", "19200")
+        and c2_parity.lower() == "none"
+        and c2_resp_num == 0.0
+    )
+
+    if (dnp_uses_com2 and not dnp_uses_com1) or (c1_is_factory_default and c2_is_non_default):
+        hint = "DNP channel uses COM2" if (dnp_uses_com2 and not dnp_uses_com1) else "COM1 is at factory default and COM2 is customized"
+        return ComPortRelocationPlan(
+            active=True,
+            source_cpu=cpu,
+            is_9e=is_9e,
+            use_com1_for_com2=False,
+            com1_summary=com1_summary,
+            com2_summary=com2_summary,
+            reason=(
+                f"{prefix}: kept G30 COM2 ({com2_summary}) instead of COM1 "
+                f"({com1_summary}) — {hint}"
+            ),
+            relocated_com1_labels=frozenset(),
+        )
+
+    return ComPortRelocationPlan(
+        active=True,
+        source_cpu=cpu,
+        is_9e=is_9e,
+        use_com1_for_com2=True,
+        com1_summary=com1_summary,
+        com2_summary=com2_summary,
+        reason=(
+            f"{prefix}: relocated COM1 ({com1_summary}) -> G60 COM2 "
+            f"(superseded G30 COM2: {com2_summary})"
+        ),
+        relocated_com1_labels=present_com1,
+    )
+
+
+def com_relocation_adjustment_note(
+    plan: ComPortRelocationPlan,
+    applied_val: str,
+    original_com2_val: Optional[str],
+) -> str:
+    """Return a concise per-setting adjustment note for the HTML report."""
+    prefix = f"9E CPU ({plan.source_cpu})" if plan.is_9e else f"COM1 CPU ({plan.source_cpu or 'unknown'})"
+    if plan.use_com1_for_com2:
+        if original_com2_val is not None and original_com2_val != applied_val:
+            return (
+                f"{prefix} COM1 -> COM2 relocation: applied COM1 {applied_val} "
+                f"(G30 COM2 was {original_com2_val})"
+            )
+        return f"{prefix} COM1 -> COM2 relocation: applied COM1 {applied_val}"
+    return (
+        f"{prefix} COM1/COM2 check: kept G30 COM2 {applied_val} "
+        f"(COM1 was {plan.com1_summary})"
+    )
+
+
+def remap_dnp_com1_port_xml(
+    g60_el: ET.Element,
+    g30_el: ET.Element,
+    *,
+    g60_has_com1: bool,
+) -> Optional[str]:
+    """Remap DNP Channel port selection from COM1 - RS485 to COM2 - RS485 when G60 has no COM1."""
+    if g60_has_com1:
+        return None
+    raw_val = g30_el.get("value", "")
+    enum_val = g30_el.get("EnumValue", "")
+    if _is_dnp_port_match(raw_val, enum_val, "1", "COM1"):
+        g60_el.set("value", "COM2 - RS485")
+        g60_el.set("EnumValue", "2")
+        return "COM1 -> COM2 relocation: DNP port remapped (COM1 - RS485 -> COM2 - RS485)"
+    return None
+
+
+def remap_dnp_com1_port_urs(
+    g30_value: str,
+    *,
+    g60_has_com1: bool,
+) -> tuple[str, Optional[str]]:
+    """Remap URS DNP Channel port value from '1 (COM1 - RS485)' to '2 (COM2 - RS485)'."""
+    if g60_has_com1:
+        return g30_value, None
+    if _is_dnp_port_match(g30_value, "", "1", "COM1"):
+        return (
+            "2 (COM2 - RS485)",
+            "COM1 -> COM2 relocation: DNP port remapped (COM1 - RS485 -> COM2 - RS485)",
+        )
+    return g30_value, None
+
+
+_MODBUS_SLAVE_ADDRESS_LABEL = "UR_DATA_MODBUS_SLAVE_ADDRESS"
+_MODBUS_SLAVE_ADDRESS_MIN = 1
+_MODBUS_SLAVE_ADDRESS_MAX = 254
+_MODBUS_SLAVE_ADDRESS_DEFAULT = 254
+
+
+def validate_modbus_slave_address(value: Optional[int | str]) -> Optional[int]:
+    """Validate an optional manual Modbus Slave Address override (integer 1..254).
+
+    Returns None for None or blank strings; raises ValueError otherwise.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("Modbus Slave Address must be a whole number between 1 and 254.")
+    if isinstance(value, int):
+        addr = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if not text.isdigit():
+            raise ValueError("Modbus Slave Address must be a whole number between 1 and 254.")
+        addr = int(text)
+    else:
+        raise ValueError("Modbus Slave Address must be a whole number between 1 and 254.")
+
+    if not (_MODBUS_SLAVE_ADDRESS_MIN <= addr <= _MODBUS_SLAVE_ADDRESS_MAX):
+        raise ValueError("Modbus Slave Address must be a whole number between 1 and 254.")
+    return addr
+
+
+def detect_modbus_slave_address(raw_value: Optional[str]) -> tuple[str, Optional[int]]:
+    """Classify the Modbus Slave Address found in a source file.
+
+    Returns (status, address):
+      - ("missing", None)     when absent or unparseable / out of range
+      - ("default_254", 254)  when set to EnerVista's factory default 254
+      - ("found", addr)       when explicitly set to 1..253
+    """
+    if raw_value is None:
+        return "missing", None
+    text = str(raw_value).strip()
+    if not text:
+        return "missing", None
+    match = _NUM_PATTERN.match(text)
+    if not match:
+        return "missing", None
+    num_str = match.group(1)
+    try:
+        num = float(num_str)
+    except ValueError:
+        return "missing", None
+    if not num.is_integer():
+        return "missing", None
+    addr = int(num)
+    if not (_MODBUS_SLAVE_ADDRESS_MIN <= addr <= _MODBUS_SLAVE_ADDRESS_MAX):
+        return "missing", None
+    if addr == _MODBUS_SLAVE_ADDRESS_DEFAULT:
+        return "default_254", addr
+    return "found", addr
+
 
 def build_flex_operand_map(root: ET.Element) -> dict[str, str]:
     """Map flex operand display names to G60 FlexValue codes from firmware operand tables.
@@ -1091,7 +1409,9 @@ def convert(
     output_dir: Path,
     *,
     output_stem_override: Optional[str] = None,
+    modbus_slave_address: Optional[int | str] = None,
 ) -> VerificationResult:
+    modbus_override = validate_modbus_slave_address(modbus_slave_address)
     print(f"Reading G30      : {g30_path}")
     g30_root = validate_g30_settings_xml(g30_path)
     print(f"Reading G60      : {g60_template_path}")
@@ -1177,6 +1497,31 @@ def convert(
             file=sys.stderr,
         )
 
+    g60_labels = {s.get("labelID", "") for s in g60_root.iter("Setting")}
+    g60_has_com1 = any(lbl in g60_labels for lbl in _COM1_RELOCATABLE_LABELS)
+    g60_has_com2 = any(lbl in g60_labels for lbl in _COM1_TO_COM2_LABELS)
+    g30_serial_values: dict[str, str] = {}
+    for lbl in (*_COM1_RELOCATABLE_LABELS, *_COM1_TO_COM2_LABELS):
+        el = g30_lookup.get((lbl, "1", "1", "1", "0"))
+        if el is not None:
+            g30_serial_values[lbl] = el.get("value", "")
+    g30_dnp_ports: dict[str, tuple[str, str]] = {}
+    for lbl in _DNP_CHANNEL_PORT_LABELS:
+        el = g30_lookup.get((lbl, "1", "1", "1", "0"))
+        if el is not None:
+            g30_dnp_ports[lbl] = (el.get("value", ""), el.get("EnumValue", ""))
+    com_plan = plan_com_port_relocation(
+        g30_root.get("orderCode", ""),
+        g30_serial_values,
+        g60_has_com1=g60_has_com1,
+        g60_has_com2=g60_has_com2,
+        g30_dnp_ports=g30_dnp_ports,
+    )
+    if com_plan.active:
+        print(f"  Serial COM remap : {com_plan.reason}")
+    if modbus_override is not None:
+        print(f"  Modbus address   : {modbus_override} (manual entry)")
+
     transferred_records: list[TransferredRecord] = []
     g60_only_records: list[G60OnlyRecord] = []
     transferred_keys: set[tuple[str, str, str, str, str]] = set()
@@ -1192,6 +1537,59 @@ def convert(
         path = g60_path_map.get(id(setting), "")
 
         g30_match = g30_lookup.get(key)
+        if key[0] == _MODBUS_SLAVE_ADDRESS_LABEL and modbus_override is not None:
+            g60_template_value = setting.get("value", "")
+            orig_val = g30_match.get("value", "") if g30_match is not None else "(not in G30)"
+            new_val = str(modbus_override)
+            setting.set("value", new_val)
+            note = (
+                f"Manual Modbus Slave Address entry: {modbus_override}"
+                + (
+                    f" (G30 had {orig_val})"
+                    if g30_match is not None
+                    else " (not present in G30 source)"
+                )
+            )
+            transferred_records.append(
+                TransferredRecord(
+                    path=path,
+                    label_id=key[0],
+                    group=key[1],
+                    module=key[2],
+                    item=key[3],
+                    bit=key[4],
+                    g60_name=setting.get("screenName", ""),
+                    g30_name=g30_match.get("screenName", "") if g30_match is not None else setting.get("screenName", ""),
+                    setting_type=setting.get("SettingType", ""),
+                    g30_value=new_val,
+                    original_g30_value=orig_val,
+                    g60_template_value=g60_template_value,
+                    range_warning=check_range(setting, new_val),
+                    adjustment_note=note,
+                )
+            )
+            transferred_keys.add(key)
+            continue
+
+        com_adjustment_note: Optional[str] = None
+        if com_plan.active and key[0] in _COM1_TO_COM2_LABELS:
+            if com_plan.use_com1_for_com2:
+                g30_com1 = g30_lookup.get(
+                    (_COM1_TO_COM2_LABELS[key[0]], key[1], key[2], key[3], key[4])
+                )
+                if g30_com1 is not None:
+                    original_com2_display = (
+                        g30_match.get("value", "") if g30_match is not None else None
+                    )
+                    g30_match = g30_com1
+                    com_adjustment_note = com_relocation_adjustment_note(
+                        com_plan, g30_com1.get("value", ""), original_com2_display
+                    )
+            elif g30_match is not None:
+                com_adjustment_note = com_relocation_adjustment_note(
+                    com_plan, g30_match.get("value", ""), g30_match.get("value", "")
+                )
+
         if g30_match is not None:
             g60_template_value = setting.get("value", "")
             rec = TransferredRecord(
@@ -1216,6 +1614,27 @@ def convert(
                 g30_signal_code_to_name,
                 g60_signal_name_to_code,
             )
+            if key[0] in _DNP_CHANNEL_PORT_LABELS:
+                dnp_note = remap_dnp_com1_port_xml(
+                    setting, g30_match, g60_has_com1=g60_has_com1
+                )
+                if dnp_note:
+                    rec.adjustment_note = dnp_note
+            if com_adjustment_note:
+                rec.adjustment_note = com_adjustment_note
+            if com_plan.active and com_plan.use_com1_for_com2:
+                if key[0] == _COM2_SELECTION_LABEL and setting.get("EnumValue") != "0":
+                    setting.set("value", "RS485")
+                    setting.set("EnumValue", "0")
+                    rec.adjustment_note = (
+                        "9E CPU COM1 -> COM2 relocation: forced COM2 Selection to RS485"
+                    )
+                elif key[0] == _COM2_PORT_FUNCTION_LABEL and setting.get("EnumValue") != "1":
+                    setting.set("value", "Enabled")
+                    setting.set("EnumValue", "1")
+                    rec.adjustment_note = (
+                        "9E CPU COM1 -> COM2 relocation: enabled RS485 COM2 Port Function"
+                    )
             rec.g30_value = setting.get("value", "")
             if setting.get("SettingType") == "Number":
                 rec.range_warning = check_range(setting, rec.g30_value)
@@ -1241,7 +1660,7 @@ def convert(
     }
     dropped_records: list[DroppedRecord] = []
     for key, el in g30_lookup.items():
-        if key not in g60_keys:
+        if key not in g60_keys and key[0] not in com_plan.relocated_com1_labels:
             dropped_records.append(DroppedRecord(
                 path=g30_path_map.get(id(el), ""),
                 label_id=key[0],
@@ -1775,18 +2194,36 @@ if __name__ == "__main__":
     here = Path(__file__).parent
 
     # Developer CLI only — end users should run G30-to-G60-Converter.exe.
-    #   python convert_g30_to_g60.py  <g30_source.xml>  [output_dir]
-    if len(sys.argv) < 2:
-        print("Usage:  python convert_g30_to_g60.py  <g30_source.xml>  [output_dir]")
+    #   python convert_g30_to_g60.py  <g30_source.xml>  [output_dir] [--modbus-address N]
+    args = list(sys.argv[1:])
+    modbus_addr_arg: Optional[str] = None
+    positional: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--modbus-address" and i + 1 < len(args):
+            modbus_addr_arg = args[i + 1]
+            i += 2
+            continue
+        positional.append(args[i])
+        i += 1
+
+    if not positional:
+        print("Usage:  python convert_g30_to_g60.py  <g30_source.xml>  [output_dir] [--modbus-address N]")
         print(f"  G60 template : bases/G60 Base.xml (under script folder)")
         print(f"  Output dir   : {here / 'Converted'}  (default)")
         sys.exit(0)
 
-    g30_path  = Path(sys.argv[1])
-    output_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else here / "Converted"
+    g30_path = Path(positional[0])
+    output_dir = Path(positional[1]) if len(positional) > 1 else here / "Converted"
 
     if not g30_path.exists():
         print(f"ERROR: File not found: {g30_path}", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        modbus_override = validate_modbus_slave_address(modbus_addr_arg)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
 
     print(f"Reading: {g30_path.name}")
@@ -1796,4 +2233,4 @@ if __name__ == "__main__":
         print(f"ERROR: Base template not found: {g60_template_path}", file=sys.stderr)
         sys.exit(1)
 
-    convert(g30_path, g60_template_path, output_dir)
+    convert(g30_path, g60_template_path, output_dir, modbus_slave_address=modbus_override)

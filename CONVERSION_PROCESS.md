@@ -866,6 +866,33 @@ output_urs = UrsFile(
 write_urs_file(output_urs, output_path)
 ```
 
+### 9E CPU Serial Port Relocation (COM1 → COM2)
+
+On older G30 **9E CPUs** (order code second segment starting with `E`, e.g., `G30-E00-...`), rear RS485 Modbus is wired to **COM1** (`D1b/D2b/D3b`). G60 **9U/9V CPUs** (`G60-V00-...`) replace COM1 with Ethernet and expose only **RS485 COM2** (`D1a/D2a/D3a`). Both the XML and URS pipelines run `plan_com_port_relocation()` to handle this automatically:
+
+| Source register (G30) | Target register (G60) | Rule |
+|----------------------|----------------------|------|
+| `UR_DATA_RS485_COM1_BAUD_RATE` | `UR_DATA_RS485_COM2_BAUD_RATE` | Relocated when G60 has COM2 only |
+| `UR_DATA_RS485_COM1_PARITY` | `UR_DATA_RS485_COM2_PARITY` | Relocated when G60 has COM2 only |
+| `UR_DATA_COM1_MINIMUM_RESPONSE_TIME` | `UR_DATA_COM2_MINIMUM_RESPONSE_TIME` | Relocated when G60 has COM2 only |
+| `UR_DATA_DNP_CHANNEL_1/2_PORT` = `COM1 - RS485` | `COM2 - RS485` (`EnumValue = 2`) | Remapped when G60 has no COM1 |
+| `UR_DATA_COM2_SELECTION` | `0 (RS485)` | Forced when relocating COM1 → COM2 |
+| `UR_DATA_RS485_COM2_PORT_FUNCTION` | `1 (Enabled)` | Forced when relocating COM1 → COM2 |
+
+- If the G30 export has no COM2 registers (typical for FW 5.90 `.urs`) or COM1 and COM2 match, COM1 is relocated to COM2 directly.
+- If both COM1 and COM2 are present and differ, COM1 is relocated to COM2 unless DNP explicitly targets COM2 (not COM1) or COM1 is untouched factory default (`115200, None, 0 ms`) while COM2 is customized. (`19200, None, 0 ms` is not treated as unused because real 9E sites run `19200` on COM1.)
+- Relocated COM1 registers are excluded from the HTML report's **Dropped G30 Settings** table and recorded under **Automatic Adjustments**.
+- The AiO GUI (`inspect_g30_file()`) displays a COM relocation banner when a 9E/COM1 source is selected.
+
+### Manual Modbus Slave Address Entry
+
+On G30 9E `.urs` exports, EnerVista omits `UR_DATA_MODBUS_SLAVE_ADDRESS` completely, and many offline 9U/XML copies retain factory default `254` instead of the live relay's slave address. Both pipelines accept an optional manual override (`1`–`254`):
+
+- **AiO GUI (Single Convert):** Displays an inline Modbus Slave Address input when the source address is missing or `254`, and prompts before converting if a missing address has not been supplied (with **Apply & Convert**, **Keep Default (254)**, and **Cancel**).
+- **AiO GUI (Batch Queue):** Adds a per-file **Modbus** column for overriding missing or `254` addresses while showing detected addresses (`1`–`253`) read-only.
+- **CLIs:** Both `convert_g30_to_g60.py` and `convert_g30_to_g60_urs.py` accept `--modbus-address <1-254>`.
+- The override is applied even when `UR_DATA_MODBUS_SLAVE_ADDRESS` is absent from the G30 source and recorded under **Automatic Adjustments** in the `_OR.html` report.
+
 - **`update_header_for_output()`** rewrites order code, firmware version, and timestamp but **preserves the template's checksum/token (field 8)** — EnerVista rejects files with a missing token.
 - **`ensure_device_tail()`** (inside `write_urs_file`) appends the `[FlexGraphFormat]` / `[MeteringNFormat]` / `[VAL_61850]` blocks if a blank base lacks them, so the output imports as a full device readback.
 - Output is written as **UTF-8 with CRLF** line endings (required by EnerVista), and the same overwrite-protection guard as the XML pipeline prevents clobbering any input file.

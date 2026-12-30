@@ -32,9 +32,19 @@ class FirmwareNote:
 
 CONVERTER_CHANGELOG: tuple[ChangelogEntry, ...] = (
     ChangelogEntry(
-        version="1.1.0",
+        version="1.2.0",
         date="2026-12",
         tag="Latest",
+        highlights=(
+            "Automatic 9E CPU (G30-E...) rear RS485 COM1 → COM2 serial port relocation (Baud Rate, Parity, Min Response Time) across both URS and XML pipelines, plus DNP Channel 1/2 COM1 - RS485 → COM2 - RS485 remapping and COM2 RS485/Enabled safeguards.",
+            "Added manual Modbus Slave Address (1–254) entry step in the GUI (inline banner + pre-convert prompt dialog when missing in source, plus per-file Modbus column in Batch Queue) and --modbus-address CLI flag for both XML and URS converters.",
+            "Relocated COM1 registers and manual Modbus overrides are logged under Automatic Adjustments in _OR.html (with relocated COM1 rows excluded from Dropped Settings).",
+        ),
+    ),
+    ChangelogEntry(
+        version="1.1.0",
+        date="2026-12",
+        tag="Stable",
         highlights=(
             "Redesigned desktop UI with Split-Rail Studio layout and instant .urs / .xml auto-detection.",
             "Added G60 Firmware 8.8x (v880) paired base templates and AnalogoperandTo61850_880.csv.",
@@ -47,7 +57,7 @@ CONVERTER_CHANGELOG: tuple[ChangelogEntry, ...] = (
     ChangelogEntry(
         version="1.0.9",
         date="2026-08",
-        tag="Stable",
+        tag="",
         highlights=(
             "Fixed UTF-8 BOM handling when reading and writing aio/version.json.",
             "Added release notes automation with CI SHA256 hashes and stress test summaries.",

@@ -91,14 +91,21 @@ else:
 import flet as ft  # noqa: E402
 
 from convert_g30_to_g60 import (  # noqa: E402
+    _COM1_RELOCATABLE_LABELS,
+    _COM1_TO_COM2_LABELS,
+    _DNP_CHANNEL_PORT_LABELS,
+    _MODBUS_SLAVE_ADDRESS_LABEL,
     convert,
     derive_g30_identity_from_urs_stem,
     derive_output_device_name,
     derive_output_file_stem,
+    detect_modbus_slave_address,
     parse_xml,
+    plan_com_port_relocation,
     resolve_analogoperand_csv_detailed,
     ur_title_case,
     validate_g30_settings_xml,
+    validate_modbus_slave_address,
 )
 from convert_g30_to_g60_urs import (  # noqa: E402
     UrsConversionStats,
@@ -220,6 +227,9 @@ class SourceFileInfo:
     size_bytes: int
     csv_status: str  # "exact" | "fallback" | "xml" | "missing"
     csv_note: str
+    com_relocation_note: str = ""
+    modbus_status: str = "missing"  # "found" | "default_254" | "missing"
+    modbus_address: int | None = None
     error: str = ""
 
 
@@ -228,6 +238,7 @@ class BatchItem:
     info: SourceFileInfo
     status: str = "queued"  # queued | running | ok | mismatch | error
     status_detail: str = ""
+    modbus_input: str = ""
     output_path: Path | None = None
     report_path: Path | None = None
     verification: VerificationResult | None = None
@@ -308,6 +319,30 @@ def inspect_g30_file(path: Path, target_fw: str = "") -> SourceFileInfo:
             csv_status = "missing"
             csv_note = "Analogoperand CSV tables unavailable; User Display remapping limited."
 
+        urs_lookup = parsed.data_lookup()
+        g30_serial_values = {
+            lbl: urs_lookup[(lbl, "1", "1", "1")].value
+            for lbl in (*_COM1_RELOCATABLE_LABELS, *_COM1_TO_COM2_LABELS)
+            if (lbl, "1", "1", "1") in urs_lookup
+        }
+        g30_dnp_ports = {
+            lbl: (urs_lookup[(lbl, "1", "1", "1")].value, "")
+            for lbl in _DNP_CHANNEL_PORT_LABELS
+            if (lbl, "1", "1", "1") in urs_lookup
+        }
+        com_plan = plan_com_port_relocation(
+            order_code,
+            g30_serial_values,
+            g60_has_com1=False,
+            g60_has_com2=True,
+            g30_dnp_ports=g30_dnp_ports,
+        )
+
+        mb_row = urs_lookup.get((_MODBUS_SLAVE_ADDRESS_LABEL, "1", "1", "1"))
+        modbus_status, modbus_address = detect_modbus_slave_address(
+            mb_row.value if mb_row is not None else None
+        )
+
         return SourceFileInfo(
             path=path,
             fmt="urs",
@@ -318,6 +353,9 @@ def inspect_g30_file(path: Path, target_fw: str = "") -> SourceFileInfo:
             size_bytes=size,
             csv_status=csv_status,
             csv_note=csv_note,
+            com_relocation_note=com_plan.reason if com_plan.active else "",
+            modbus_status=modbus_status,
+            modbus_address=modbus_address,
         )
 
     if ext == ".xml":
@@ -330,16 +368,41 @@ def inspect_g30_file(path: Path, target_fw: str = "") -> SourceFileInfo:
                 error=str(exc),
             )
         reg_count = sum(1 for _ in root.iter("Setting"))
+        g30_serial_values = {}
+        g30_dnp_ports = {}
+        raw_modbus: str | None = None
+        for s in root.iter("Setting"):
+            if (s.get("group", "0"), s.get("module", "0"), s.get("item", "0"), s.get("bit", "0")) != ("1", "1", "1", "0"):
+                continue
+            lid = s.get("labelID", "")
+            if lid in _COM1_RELOCATABLE_LABELS or lid in _COM1_TO_COM2_LABELS:
+                g30_serial_values[lid] = s.get("value", "")
+            elif lid in _DNP_CHANNEL_PORT_LABELS:
+                g30_dnp_ports[lid] = (s.get("value", ""), s.get("EnumValue", ""))
+            elif lid == _MODBUS_SLAVE_ADDRESS_LABEL:
+                raw_modbus = s.get("value", "")
+        order_code = root.get("orderCode", "")
+        com_plan = plan_com_port_relocation(
+            order_code,
+            g30_serial_values,
+            g60_has_com1=False,
+            g60_has_com2=True,
+            g30_dnp_ports=g30_dnp_ports,
+        )
+        modbus_status, modbus_address = detect_modbus_slave_address(raw_modbus)
         return SourceFileInfo(
             path=path,
             fmt="xml",
             g30_fw=root.get("version", ""),
-            order_code=root.get("orderCode", ""),
+            order_code=order_code,
             device_name_raw=root.get("deviceName", ""),
             register_count=reg_count,
             size_bytes=size,
             csv_status="xml",
             csv_note="XML export includes embedded EnumType 10013 signal table + full HTML report (_OR.html).",
+            com_relocation_note=com_plan.reason if com_plan.active else "",
+            modbus_status=modbus_status,
+            modbus_address=modbus_address,
         )
 
     return SourceFileInfo(
@@ -381,6 +444,7 @@ class ConverterStudio:
         # Single-convert state
         self.single_info: SourceFileInfo | None = None
         self.single_out_dir = str(default_output_dir())
+        self.single_modbus_input = ""
         self.single_busy = False
         self.single_log = ""
         self.single_error = ""
@@ -404,6 +468,7 @@ class ConverterStudio:
         # Dialog instances
         self.about_dialog = ft.AlertDialog(modal=True)
         self.error_dialog = ft.AlertDialog(modal=True)
+        self.modbus_dialog = ft.AlertDialog(modal=True)
 
         # Root layout containers
         self.rail_container = ft.Container(width=206)
@@ -752,6 +817,7 @@ class ConverterStudio:
             )
             if files and files[0].path:
                 self.single_info = inspect_g30_file(Path(files[0].path), target_fw=template.version)
+                self.single_modbus_input = ""
                 self.single_error = ""
                 self.single_log = ""
                 self.single_output = None
@@ -845,7 +911,14 @@ class ConverterStudio:
                         overflow=ft.TextOverflow.ELLIPSIS,
                     ),
                     ft.Text(
-                        f"{info.order_code or '(order code unavailable)'}  ·  {info.register_count:,} regs  ·  {_human_size(info.size_bytes)}",
+                        (
+                            f"{info.order_code or '(order code unavailable)'}  ·  {info.register_count:,} regs  ·  {_human_size(info.size_bytes)}"
+                            + (
+                                f"  ·  Modbus Addr: {info.modbus_address}"
+                                if info.modbus_status == "found" and info.modbus_address is not None
+                                else ""
+                            )
+                        ),
                         size=11,
                         font_family="Consolas",
                         color=pal.dim,
@@ -950,6 +1023,71 @@ class ConverterStudio:
                 banners.append(self._status_banner(ft.Icons.WARNING_AMBER_ROUNDED, info.csv_note, pal.warn, pal.warn_bg))
             elif info.csv_status == "xml":
                 banners.append(self._status_banner(ft.Icons.INFO_OUTLINE, info.csv_note, pal.accent, pal.chip_bg))
+            if info.com_relocation_note:
+                banners.append(self._status_banner(ft.Icons.SWAP_HORIZ, info.com_relocation_note, pal.accent, pal.chip_bg))
+            if not urs_blocked and info.modbus_status in ("missing", "default_254"):
+                mb_is_missing = info.modbus_status == "missing"
+                mb_fg = pal.warn if mb_is_missing else pal.accent
+                mb_bg = pal.warn_bg if mb_is_missing else pal.chip_bg
+                mb_msg = (
+                    "Modbus Slave Address was not found in this source file (common on 9E .urs exports). "
+                    "Enter the site's Modbus address (1–254) below so it is written directly into the G60 file."
+                    if mb_is_missing
+                    else "Source file uses factory default Modbus Slave Address 254 (EnerVista often omits live addresses in offline copies). "
+                    "Enter a site address (1–254) to override, or leave blank to keep 254."
+                )
+
+                def on_single_modbus_change(e: ft.ControlEvent) -> None:
+                    raw = (e.control.value or "").strip()
+                    self.single_modbus_input = raw
+                    try:
+                        validate_modbus_slave_address(raw)
+                        e.control.error = None
+                    except ValueError:
+                        e.control.error = "Enter 1–254"
+                    e.control.update()
+
+                initial_mb_err: str | None = None
+                if self.single_modbus_input:
+                    try:
+                        validate_modbus_slave_address(self.single_modbus_input)
+                    except ValueError:
+                        initial_mb_err = "Enter 1–254"
+
+                banners.append(
+                    ft.Container(
+                        bgcolor=mb_bg,
+                        border=ft.Border.all(1, mb_fg),
+                        border_radius=8,
+                        padding=ft.Padding.symmetric(horizontal=12, vertical=9),
+                        content=ft.Row(
+                            spacing=12,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=_controls([
+                                ft.Icon(
+                                    ft.Icons.WARNING_AMBER_ROUNDED if mb_is_missing else ft.Icons.INFO_OUTLINE,
+                                    size=18,
+                                    color=mb_fg,
+                                ),
+                                ft.Text(mb_msg, size=12, color=mb_fg, expand=True),
+                                ft.TextField(
+                                    width=155,
+                                    label="Modbus Addr (1–254)",
+                                    hint_text="e.g. 4" if mb_is_missing else "254 (default)",
+                                    value=self.single_modbus_input,
+                                    error=initial_mb_err,
+                                    dense=True,
+                                    text_size=12,
+                                    keyboard_type=ft.KeyboardType.NUMBER,
+                                    input_filter=ft.NumbersOnlyInputFilter(),
+                                    bgcolor=pal.card,
+                                    disabled=self.single_busy,
+                                    on_change=on_single_modbus_change,
+                                ),
+                            ]),
+                        ),
+                    )
+                )
 
         # Lower Tabbed Inspector
         inspector_card = self._build_single_inspector(template)
@@ -1257,6 +1395,21 @@ class ConverterStudio:
         out_name = f"{predict_output_stem(info, template)}.{info.fmt}" if info and not info.error else "—"
         rep_name = f"{predict_output_stem(info, template)}_OR.html" if info and not info.error else "—"
         enc = "Latin-1 · Windows CRLF" if (info and info.fmt == "urs") else "UTF-16 LE XML + UTF-8 HTML"
+        modbus_summary = "—"
+        if info and not info.error:
+            manual_mb: int | None = None
+            try:
+                manual_mb = validate_modbus_slave_address(self.single_modbus_input)
+            except ValueError:
+                manual_mb = None
+            if manual_mb is not None:
+                modbus_summary = f"Manual: {manual_mb}"
+            elif info.modbus_status == "found" and info.modbus_address is not None:
+                modbus_summary = f"From G30: {info.modbus_address}"
+            elif info.modbus_status == "default_254":
+                modbus_summary = "Default: 254 (from G30)"
+            else:
+                modbus_summary = "Default: 254 (missing in G30)"
         return ft.Row(
             spacing=14,
             vertical_alignment=ft.CrossAxisAlignment.START,
@@ -1294,6 +1447,7 @@ class ConverterStudio:
                             ft.Text(f"HTML report   : {rep_name}", size=12, font_family="Consolas", color=pal.text),
                             ft.Text(f"Output folder : {self.single_out_dir}", size=12, font_family="Consolas", color=pal.dim),
                             ft.Text(f"Template base : {template.path.name} (FW {template.version})", size=12, color=pal.dim),
+                            ft.Text(f"Modbus Addr   : {modbus_summary}", size=12, font_family="Consolas", color=pal.text),
                             ft.Text(f"Encoding      : {enc}", size=12, color=pal.dim),
                         ],
                     ),
@@ -1308,6 +1462,115 @@ class ConverterStudio:
         info = self.single_info
         out_dir = Path(self.single_out_dir.strip() or str(default_output_dir()))
 
+        try:
+            modbus_override = validate_modbus_slave_address(self.single_modbus_input)
+        except ValueError as exc:
+            self._show_snack(str(exc))
+            return
+
+        if info.modbus_status == "missing" and modbus_override is None:
+            self._open_modbus_prompt_dialog(info, template, out_dir)
+            return
+
+        self._launch_single_conversion(info, template, out_dir, modbus_override)
+
+    def _open_modbus_prompt_dialog(
+        self,
+        info: SourceFileInfo,
+        template: BaseTemplateInfo,
+        out_dir: Path,
+    ) -> None:
+        pal = self._pal
+        addr_field = ft.TextField(
+            label="Modbus Slave Address (1–254)",
+            hint_text="e.g. 4",
+            value=self.single_modbus_input,
+            dense=True,
+            text_size=13,
+            keyboard_type=ft.KeyboardType.NUMBER,
+            input_filter=ft.NumbersOnlyInputFilter(),
+            width=220,
+        )
+
+        def on_dialog_change(e: ft.ControlEvent) -> None:
+            raw = (e.control.value or "").strip()
+            if not raw:
+                e.control.error = None
+                e.control.update()
+                return
+            try:
+                validate_modbus_slave_address(raw)
+                e.control.error = None
+            except ValueError:
+                e.control.error = "Enter a whole number 1–254"
+            e.control.update()
+
+        def apply_and_convert(_e: ft.ControlEvent) -> None:
+            raw = (addr_field.value or "").strip()
+            if not raw:
+                addr_field.error = "Enter 1–254, or choose Keep Default (254)"
+                addr_field.update()
+                return
+            try:
+                addr = validate_modbus_slave_address(raw)
+            except ValueError:
+                addr_field.error = "Enter a whole number 1–254"
+                addr_field.update()
+                return
+            self.single_modbus_input = str(addr)
+            self.page.pop_dialog()
+            self._launch_single_conversion(info, template, out_dir, addr)
+
+        def keep_default(_e: ft.ControlEvent) -> None:
+            self.page.pop_dialog()
+            self._launch_single_conversion(info, template, out_dir, None)
+
+        addr_field.on_change = on_dialog_change
+        addr_field.on_submit = apply_and_convert
+
+        self.modbus_dialog.title = ft.Row(
+            spacing=8,
+            controls=[
+                ft.Icon(ft.Icons.ROUTER_OUTLINED, color=pal.warn, size=20),
+                ft.Text("Enter Modbus Slave Address", size=16, weight=ft.FontWeight.W_700),
+            ],
+        )
+        self.modbus_dialog.content = ft.Container(
+            width=440,
+            content=ft.Column(
+                tight=True,
+                spacing=12,
+                controls=_controls([
+                    ft.Text(
+                        f"'{info.path.name}' does not include a Modbus Slave Address (common on 9E G30 .urs exports). "
+                        "Enter the site's Modbus Slave Address so it is written directly into the converted G60 file:",
+                        size=12,
+                        color=pal.text,
+                    ),
+                    addr_field,
+                    ft.Text(
+                        "If you leave it at the default (254), the technician will need to set it on site in EnerVista or on the G60 front panel.",
+                        size=11,
+                        color=pal.dim,
+                    ),
+                ]),
+            ),
+        )
+        self.modbus_dialog.actions = _controls([
+            ft.TextButton(content="Cancel", on_click=lambda _e: self.page.pop_dialog()),
+            ft.OutlinedButton(content="Keep Default (254)", on_click=_click(keep_default)),
+            ft.FilledButton(content="Apply & Convert", on_click=_click(apply_and_convert)),
+        ])
+        self.modbus_dialog.actions_alignment = ft.MainAxisAlignment.END
+        self.page.show_dialog(self.modbus_dialog)
+
+    def _launch_single_conversion(
+        self,
+        info: SourceFileInfo,
+        template: BaseTemplateInfo,
+        out_dir: Path,
+        modbus_override: int | None,
+    ) -> None:
         self.single_busy = True
         self.single_error = ""
         self.single_log = ""
@@ -1320,9 +1583,15 @@ class ConverterStudio:
         self._render()
 
         self.diagnostics.log("INFO", f"Starting single {info.fmt.upper()} conversion: {info.path.name} -> FW{template.version}")
-        self.page.run_thread(self._run_single_worker, info, template, out_dir)
+        self.page.run_thread(self._run_single_worker, info, template, out_dir, modbus_override)
 
-    def _run_single_worker(self, info: SourceFileInfo, template: BaseTemplateInfo, out_dir: Path) -> None:
+    def _run_single_worker(
+        self,
+        info: SourceFileInfo,
+        template: BaseTemplateInfo,
+        out_dir: Path,
+        modbus_override: int | None = None,
+    ) -> None:
         buf = io.StringIO()
         err: Exception | None = None
         tb_text = ""
@@ -1336,14 +1605,26 @@ class ConverterStudio:
             with redirect_stdout(buf), redirect_stderr(buf):
                 if info.fmt == "urs":
                     urs_tpl = resolve_urs_template(template.path, app_base_dir())
-                    res = convert_urs(info.path, urs_tpl, template.path, out_dir, write_report=True)
+                    res = convert_urs(
+                        info.path,
+                        urs_tpl,
+                        template.path,
+                        out_dir,
+                        write_report=True,
+                        modbus_slave_address=modbus_override,
+                    )
                     out_path = res.output_path
                     rep_path = res.report_path
                     ver = res.verification
                     stats = res.stats
                 else:
                     stem = predict_output_stem(info, template)
-                    ver = convert(info.path, template.path, out_dir)
+                    ver = convert(
+                        info.path,
+                        template.path,
+                        out_dir,
+                        modbus_slave_address=modbus_override,
+                    )
                     out_path = out_dir / f"{stem}.xml"
                     rep_path = out_dir / f"{stem}_OR.html"
                     if not out_path.is_file():
@@ -1505,6 +1786,7 @@ class ConverterStudio:
                             ft.Text("G30 Source File", size=11, weight=ft.FontWeight.W_700, color=pal.dim, expand=4),
                             ft.Text("Format / FW", size=11, weight=ft.FontWeight.W_700, color=pal.dim, width=105),
                             ft.Text("Order Code", size=11, weight=ft.FontWeight.W_700, color=pal.dim, expand=3),
+                            ft.Text("Modbus", size=11, weight=ft.FontWeight.W_700, color=pal.dim, width=92),
                             ft.Text("Status", size=11, weight=ft.FontWeight.W_700, color=pal.dim, width=180),
                             ft.Text("Actions", size=11, weight=ft.FontWeight.W_700, color=pal.dim, width=84),
                         ]
@@ -1544,6 +1826,47 @@ class ConverterStudio:
                         )
                     )
 
+                if item.info.modbus_status == "found" and item.info.modbus_address is not None:
+                    mb_ctrl: ft.Control = ft.Text(
+                        str(item.info.modbus_address),
+                        size=11,
+                        font_family="Consolas",
+                        color=pal.text,
+                    )
+                elif item.info.error:
+                    mb_ctrl = ft.Text("—", size=11, color=pal.dim)
+                else:
+                    def make_batch_mb_handler(it: BatchItem):
+                        def on_change(e: ft.ControlEvent) -> None:
+                            raw = (e.control.value or "").strip()
+                            it.modbus_input = raw
+                            try:
+                                validate_modbus_slave_address(raw)
+                                e.control.error = None
+                            except ValueError:
+                                e.control.error = "1–254"
+                            e.control.update()
+                        return on_change
+
+                    b_err: str | None = None
+                    if item.modbus_input:
+                        try:
+                            validate_modbus_slave_address(item.modbus_input)
+                        except ValueError:
+                            b_err = "1–254"
+                    mb_ctrl = ft.TextField(
+                        width=78,
+                        hint_text="Addr?" if item.info.modbus_status == "missing" else "254",
+                        value=item.modbus_input,
+                        error=b_err,
+                        dense=True,
+                        text_size=11,
+                        keyboard_type=ft.KeyboardType.NUMBER,
+                        input_filter=ft.NumbersOnlyInputFilter(),
+                        disabled=self.batch_busy,
+                        on_change=make_batch_mb_handler(item),
+                    )
+
                 rows_ui.append(
                     ft.Container(
                         padding=ft.Padding.symmetric(horizontal=14, vertical=8),
@@ -1567,6 +1890,7 @@ class ConverterStudio:
                                     expand=3,
                                     overflow=ft.TextOverflow.ELLIPSIS,
                                 ),
+                                ft.Container(width=92, content=mb_ctrl),
                                 ft.Container(width=180, content=st_ctrl),
                                 ft.Row(width=84, spacing=0, controls=row_actions),
                             ]),
@@ -1690,6 +2014,14 @@ class ConverterStudio:
     def _start_batch_convert(self, _e: ft.ControlEvent) -> None:
         if self.batch_busy or not self.batch_items:
             return
+        for it in self.batch_items:
+            if it.info.error:
+                continue
+            try:
+                validate_modbus_slave_address(it.modbus_input)
+            except ValueError:
+                self._show_snack(f"Invalid Modbus address for {it.info.path.name} (must be 1–254).")
+                return
         template = self._selected_template()
         out_dir = Path(self.batch_out_dir.strip() or str(default_output_dir()))
 
@@ -1755,6 +2087,7 @@ class ConverterStudio:
             unique_stem = self._reserve_unique_stem(base_stem, item.info.fmt, out_dir, reserved_stems)
 
             try:
+                item_modbus = validate_modbus_slave_address(item.modbus_input)
                 with redirect_stdout(buf), redirect_stderr(buf):
                     if item.info.fmt == "urs" and urs_tpl is not None:
                         res = convert_urs(
@@ -1764,6 +2097,7 @@ class ConverterStudio:
                             out_dir,
                             write_report=True,
                             output_stem_override=unique_stem,
+                            modbus_slave_address=item_modbus,
                         )
                         item.output_path = res.output_path
                         item.report_path = res.report_path
@@ -1774,6 +2108,7 @@ class ConverterStudio:
                             template.path,
                             out_dir,
                             output_stem_override=unique_stem,
+                            modbus_slave_address=item_modbus,
                         )
                         item.output_path = out_dir / f"{unique_stem}.xml"
                         item.report_path = out_dir / f"{unique_stem}_OR.html"

@@ -15,6 +15,7 @@ signal table (EnumType 10013). A companion XML remains an optional override.
 Usage:
   python convert_g30_to_g60_urs.py  <g30_source.urs>  [output_dir]
       [--firmware 860|8.5x|...]  [--g60-xml PATH]  [--g60-urs PATH]
+      [--modbus-address N]
 """
 
 from __future__ import annotations
@@ -29,8 +30,14 @@ from typing import Optional
 from aio.base_templates import resolve_base_template
 
 from convert_g30_to_g60 import (
+    _COM1_RELOCATABLE_LABELS,
+    _COM1_TO_COM2_LABELS,
+    _COM2_PORT_FUNCTION_LABEL,
+    _COM2_SELECTION_LABEL,
+    _DNP_CHANNEL_PORT_LABELS,
     _G60_ASSIGN_VO_BASE,
     _G60_USER_DISPLAY_CODE_OFFSET,
+    _MODBUS_SLAVE_ADDRESS_LABEL,
     _USER_DISPLAY_ITEMS_LABEL,
     DroppedRecord,
     G60OnlyRecord,
@@ -44,6 +51,7 @@ from convert_g30_to_g60 import (
     build_signal_code_map_from_urs_annotations,
     build_signal_operand_tables,
     check_range,
+    com_relocation_adjustment_note,
     derive_g30_identity_from_urs_stem,
     derive_output_device_name,
     derive_output_file_stem,
@@ -52,11 +60,14 @@ from convert_g30_to_g60 import (
     maybe_adjust_legacy_number_value,
     parse_coded_urs_display,
     parse_xml,
+    plan_com_port_relocation,
     reformat_number_value,
+    remap_dnp_com1_port_urs,
     resolve_analogoperand_csv,
     resolve_analogoperand_csv_detailed,
     transfer_value,
     ur_title_case,
+    validate_modbus_slave_address,
 )
 from urs_io import (
     UrsDataRow,
@@ -335,6 +346,7 @@ def convert_urs(
     app_dir: Optional[Path] = None,
     write_report: bool = True,
     output_stem_override: Optional[str] = None,
+    modbus_slave_address: Optional[int | str] = None,
 ) -> UrsConvertResult:
     """
     Convert a G30 .urs file to G60 format.
@@ -342,6 +354,7 @@ def convert_urs(
     Returns the written output path, post-write verification report, and
     optional HTML conversion report path (written beside the .urs output).
     """
+    modbus_override = validate_modbus_slave_address(modbus_slave_address)
     root_dir = app_dir or app_root_dir()
 
     print(f"Reading G30 URS  : {g30_urs_path}")
@@ -449,6 +462,31 @@ def convert_urs(
     g60_only_records: list[G60OnlyRecord] = []
     vo_names = _g30_virtual_output_names(g30_urs)
 
+    g60_urs_labels = {r.label_id for r in g60_urs_tpl.data_rows}
+    g60_has_com1 = any(lbl in g60_urs_labels for lbl in _COM1_RELOCATABLE_LABELS)
+    g60_has_com2 = any(lbl in g60_urs_labels for lbl in _COM1_TO_COM2_LABELS)
+    g30_serial_values: dict[str, str] = {}
+    for lbl in (*_COM1_RELOCATABLE_LABELS, *_COM1_TO_COM2_LABELS):
+        row = g30_lookup.get((lbl, "1", "1", "1"))
+        if row is not None:
+            g30_serial_values[lbl] = row.value
+    g30_dnp_ports: dict[str, tuple[str, str]] = {}
+    for lbl in _DNP_CHANNEL_PORT_LABELS:
+        row = g30_lookup.get((lbl, "1", "1", "1"))
+        if row is not None:
+            g30_dnp_ports[lbl] = (row.value, "")
+    com_plan = plan_com_port_relocation(
+        g30_urs.order_code,
+        g30_serial_values,
+        g60_has_com1=g60_has_com1,
+        g60_has_com2=g60_has_com2,
+        g30_dnp_ports=g30_dnp_ports,
+    )
+    if com_plan.active:
+        print(f"  Serial COM remap : {com_plan.reason}")
+    if modbus_override is not None:
+        print(f"  Modbus address   : {modbus_override} (manual entry)")
+
     for tpl_row in g60_urs_tpl.data_rows:
         key = tpl_row.key
         g60_key = (key[0], key[1], key[2], key[3], "0")
@@ -456,6 +494,67 @@ def convert_urs(
         g30_row = g30_lookup.get(key)
         setting_path = g60_path_map.get(id(g60_setting), "") if g60_setting is not None else ""
         setting_name = g60_setting.get("screenName", key[0]) if g60_setting is not None else key[0]
+
+        if key[0] == _MODBUS_SLAVE_ADDRESS_LABEL and modbus_override is not None:
+            new_value = str(modbus_override)
+            orig_val = g30_row.value if g30_row is not None else "(not in G30)"
+            note = (
+                f"Manual Modbus Slave Address entry: {modbus_override}"
+                + (
+                    f" (G30 had {orig_val})"
+                    if g30_row is not None
+                    else " (not present in G30 source)"
+                )
+            )
+            output_rows.append(
+                UrsDataRow(
+                    label_id=tpl_row.label_id,
+                    reg_num=tpl_row.reg_num,
+                    group=tpl_row.group,
+                    module=tpl_row.module,
+                    item=tpl_row.item,
+                    value=new_value,
+                )
+            )
+            transferred_records.append(
+                TransferredRecord(
+                    path=setting_path,
+                    label_id=key[0],
+                    group=key[1],
+                    module=key[2],
+                    item=key[3],
+                    bit="0",
+                    g60_name=setting_name,
+                    g30_name=setting_name,
+                    setting_type=g60_setting.get("SettingType", "Number") if g60_setting is not None else "Number",
+                    g30_value=new_value,
+                    g60_template_value=tpl_row.value,
+                    range_warning=check_range(g60_setting, new_value) if g60_setting is not None else None,
+                    original_g30_value=orig_val,
+                    adjustment_note=note,
+                )
+            )
+            stats.transferred += 1
+            stats.auto_adjusted += 1
+            transferred_keys.add(key)
+            continue
+
+        com_adjustment_note: Optional[str] = None
+        if com_plan.active and key[0] in _COM1_TO_COM2_LABELS:
+            if com_plan.use_com1_for_com2:
+                g30_com1_row = g30_lookup.get(
+                    (_COM1_TO_COM2_LABELS[key[0]], key[1], key[2], key[3])
+                )
+                if g30_com1_row is not None:
+                    orig_com2_val = g30_row.value if g30_row is not None else None
+                    g30_row = g30_com1_row
+                    com_adjustment_note = com_relocation_adjustment_note(
+                        com_plan, g30_com1_row.value, orig_com2_val
+                    )
+            elif g30_row is not None:
+                com_adjustment_note = com_relocation_adjustment_note(
+                    com_plan, g30_row.value, g30_row.value
+                )
 
         if g60_setting is None or g30_row is None:
             # No G30 value to transfer: keep the G60 URS template's native
@@ -500,8 +599,15 @@ def convert_urs(
                 adjusted, note = maybe_adjust_legacy_number_value(work, g30_row.value)
                 source_num = adjusted if adjusted is not None else g30_row.value
                 if note:
-                    stats.auto_adjusted += 1
                     adjustment_note = note
+                if com_adjustment_note:
+                    adjustment_note = (
+                        f"{adjustment_note}; {com_adjustment_note}"
+                        if adjustment_note
+                        else com_adjustment_note
+                    )
+                if adjustment_note:
+                    stats.auto_adjusted += 1
                 # Prefer the URS template's native format string for precision
                 # (same quantity style EnerVista stores), falling back to XML.
                 precision_template = tpl_row.value or work.get("value", "")
@@ -545,6 +651,33 @@ def convert_urs(
         )
 
         if not needs_remap:
+            out_value = g30_row.value
+            if key[0] in _DNP_CHANNEL_PORT_LABELS:
+                out_value, dnp_note = remap_dnp_com1_port_urs(
+                    out_value, g60_has_com1=g60_has_com1
+                )
+                if dnp_note:
+                    adjustment_note = dnp_note
+            if com_plan.active and com_plan.use_com1_for_com2:
+                if key[0] == _COM2_SELECTION_LABEL and not out_value.startswith("0"):
+                    out_value = "0 (RS485)"
+                    adjustment_note = (
+                        "9E CPU COM1 -> COM2 relocation: forced COM2 Selection to RS485"
+                    )
+                elif key[0] == _COM2_PORT_FUNCTION_LABEL and not out_value.startswith("1"):
+                    out_value = "1 (Enabled)"
+                    adjustment_note = (
+                        "9E CPU COM1 -> COM2 relocation: enabled RS485 COM2 Port Function"
+                    )
+            if com_adjustment_note:
+                adjustment_note = (
+                    f"{adjustment_note}; {com_adjustment_note}"
+                    if adjustment_note
+                    else com_adjustment_note
+                )
+            if adjustment_note:
+                stats.auto_adjusted += 1
+
             output_rows.append(
                 UrsDataRow(
                     label_id=tpl_row.label_id,
@@ -552,7 +685,7 @@ def convert_urs(
                     group=tpl_row.group,
                     module=tpl_row.module,
                     item=tpl_row.item,
-                    value=g30_row.value,
+                    value=out_value,
                 )
             )
             transferred_records.append(
@@ -566,8 +699,10 @@ def convert_urs(
                     g60_name=setting_name,
                     g30_name=setting_name,
                     setting_type=setting_type,
-                    g30_value=g30_row.value,
+                    g30_value=out_value,
                     g60_template_value=tpl_row.value,
+                    original_g30_value=g30_row.value if adjustment_note else None,
+                    adjustment_note=adjustment_note,
                 )
             )
             stats.transferred += 1
@@ -636,7 +771,7 @@ def convert_urs(
     g60_keys = {row.key for row in g60_urs_tpl.data_rows}
     dropped_records: list[DroppedRecord] = []
     for key, row in g30_lookup.items():
-        if key not in g60_keys:
+        if key not in g60_keys and key[0] not in com_plan.relocated_com1_labels:
             dropped_records.append(
                 DroppedRecord(
                     path="G30 URS",
@@ -754,6 +889,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     g60_urs_path: Optional[Path] = None
     g60_xml_path: Optional[Path] = None
     firmware: Optional[str] = None
+    modbus_addr_arg: Optional[str] = None
     positional: list[str] = []
 
     i = 0
@@ -769,6 +905,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             continue
         if arg == "--firmware" and i + 1 < len(args):
             firmware = args[i + 1]
+            i += 2
+            continue
+        if arg == "--modbus-address" and i + 1 < len(args):
+            modbus_addr_arg = args[i + 1]
             i += 2
             continue
         if arg in ("-h", "--help"):
@@ -806,7 +946,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    convert_urs(g30_path, g60_urs_template, g60_xml, output_dir)
+    try:
+        modbus_override = validate_modbus_slave_address(modbus_addr_arg)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    convert_urs(
+        g30_path,
+        g60_urs_template,
+        g60_xml,
+        output_dir,
+        modbus_slave_address=modbus_override,
+    )
     return 0
 
 

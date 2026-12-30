@@ -8,7 +8,7 @@ Converts GE Multilin UR series **G30** relay settings to **G60** format via a st
 
 | Metric | Result |
 |--------|--------|
-| Current converter | **v1.1.0** |
+| Current converter | **v1.2.0** |
 | Consecutive conversions | **500 / 500 passed** |
 | Workflows | URS + XML (alternating) |
 | Site files | 4 production G30 exports (FW 5.9x – 7.6x) |
